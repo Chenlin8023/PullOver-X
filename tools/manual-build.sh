@@ -16,8 +16,8 @@ root="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/.."
 out="${1:?usage: manual-build.sh <output dir>}"
 theos="${THEOS:-$HOME/theos}"
 project="$root/PullOverX.xcodeproj/project.xcproj"
-clang="${POX_CLANG:-xcrun clang}"
-lipo="${POX_LIPO:-xcrun lipo}"
+read -r -a clang <<< "${POX_CLANG:-xcrun clang}"   # 数组：命令本身可能带参数（xcrun clang）
+read -r -a lipo <<< "${POX_LIPO:-xcrun lipo}"
 sdk="${POX_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
 read -r -a archs <<< "${POX_ARCHS:-arm64 arm64e}"
 read -r -a extra_cflags <<< "${POX_EXTRA_CFLAGS:-}"
@@ -54,7 +54,7 @@ compile() {
             *.mm) std=gnu++17 ;;   # 语言按扩展名（.m / .mm）识别，C++ 标准按工程设置
             *)    std=gnu17  ;;
         esac
-        "$clang" -target "$arch-apple-ios$deployment" -std="$std" "${cflags[@]}" ${extra_cflags[@]+"${extra_cflags[@]}"} \
+        "${clang[@]}" -target "$arch-apple-ios$deployment" -std="$std" "${cflags[@]}" ${extra_cflags[@]+"${extra_cflags[@]}"} \
             -c "$root/$src" -o "$obj"
         echo "$obj" >> "$tmp/$target.$arch"
     done
@@ -71,7 +71,7 @@ link() {
     local arch slices=()
     for arch in "${archs[@]}"; do
         mkdir -p "$tmp/out/$arch/$(dirname "$product")"
-        "$clang" -target "$arch-apple-ios$deployment" -isysroot "$sdk" \
+        "${clang[@]}" -target "$arch-apple-ios$deployment" -isysroot "$sdk" \
             "-$kind" -Wl,-dead_strip_dylibs -undefined dynamic_lookup -L"$lib_dir" -F"$lib_dir" \
             "$@" ${name_flags[@]+"${name_flags[@]}"} ${extra_ldflags[@]+"${extra_ldflags[@]}"} \
             -lobjc -lc++ \
@@ -81,10 +81,10 @@ link() {
     done
     mkdir -p "$out/$(dirname "$product")"
     for arch in "${archs[@]}"; do slices+=("$tmp/out/$arch/$product"); done
-    "$lipo" -create "${slices[@]}" -output "$out/$product"
+    "${lipo[@]}" -create "${slices[@]}" -output "$out/$product"
 }
 
-echo "== manual-build: clang=$clang sdk=$sdk archs=${archs[*]} theos=$theos"
+echo "== manual-build: clang=${clang[*]} sdk=$sdk archs=${archs[*]} theos=$theos"
 
 read -r -a main_sources <<< "$(files PullOverX/compile-sources)"
 read -r -a camera_sources <<< "$(files PullOverXCamera/compile-sources)"

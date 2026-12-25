@@ -1,9 +1,11 @@
 name: build-deb
 
 # 推 diag/** 、enhance/** 分支：macOS + 官方 Xcode 工具链打 roothide（arm64e）包，产物过终审闸门。
-# 手动触发可选路线：
-#   xcode-27  原生 xcodebuild（Xcode 27.2，与上游发布包同工具链）——默认
-#   fallback  旧镜像 Xcode 26.3 手工编译（tools/manual-build.sh）——xcode-27 机器抢不到时用
+# 手动触发可选路线（inputs.route）：
+#   xcode-27       原生 xcodebuild（Xcode 27.2，与上游发布包同工具链）——默认，推送触发也走这条
+#   fallback       macos-26 镜像（arm64，Xcode 26.6）手工编译 tools/manual-build.sh —— xcode-27 机器抢不到时用
+#   fallback-intel macos-15-intel 镜像（Xcode 26.3）手工编译 —— 机器最好抢，但 Homebrew 在 Intel 上
+#                  没有预编译包，装依赖要从源码编译 ~25 分钟，只作最后备用
 # 发版/上源不在这里——这里只出实机测试包。
 
 on:
@@ -16,9 +18,9 @@ on:
   workflow_dispatch:
     inputs:
       route:
-        description: "构建路线：xcode-27 = 原生 xcodebuild；fallback = Xcode 26.3 手工编译（旧镜像，机器好抢）"
+        description: "构建路线（见文件头注释）"
         type: choice
-        options: [xcode-27, fallback]
+        options: [xcode-27, fallback, fallback-intel]
         default: xcode-27
 
 permissions:
@@ -26,13 +28,16 @@ permissions:
 
 jobs:
   build:
-    name: build roothide deb (${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback') && 'Xcode 26.3 manual clang' || 'Xcode 27.2 xcodebuild' }})
+    name: build roothide deb (${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback' && 'Xcode 26.6 manual clang') || (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback-intel' && 'Xcode 26.3 manual clang') || 'Xcode 27.2 xcodebuild' }})
     # 工程文件是 Xcode 27.2 的新格式（无 pbxproj），原生路线要 Xcode 27.2（/Applications/Xcode_27.2.app）
-    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback') && 'macos-15-intel' || 'xcode-27' }}
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback' && 'macos-26') || (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback-intel' && 'macos-15-intel') || 'xcode-27' }}
     env:
       THEOS: ${{ github.workspace }}/theos
       COPYFILE_DISABLE: "1"
-      POX_USE_SHIM: ${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback') && '1' || '' }}
+      XCODE_APP: ${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback' && '/Applications/Xcode_26.6.app') || (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback-intel' && '/Applications/Xcode_26.3.app') || '/Applications/Xcode_27.2.app' }}
+      POX_USE_SHIM: ${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback' && '1') || (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback-intel' && '1') || '' }}
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_INSTALL_UPGRADE: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -44,11 +49,8 @@ jobs:
 
       - name: Select Xcode
         run: |
-          if [ "${POX_USE_SHIM}" = 1 ]; then
-            sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
-          else
-            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
-          fi
+          echo "route: runner=$RUNNER_NAME xcode=$XCODE_APP shim='${POX_USE_SHIM}'"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 

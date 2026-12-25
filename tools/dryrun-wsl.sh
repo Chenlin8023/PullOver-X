@@ -49,7 +49,8 @@ typedef NS_ENUM(NSInteger, UIGlassEffectStyle) { UIGlassEffectStyleRegular };
 @end
 H
 
-THEOS="$stub/theos" POX_CLANG="$tc/clang" POX_LIPO="$tc/lipo" POX_SDK="$theos_real/sdks/iPhoneOS16.5.sdk" \
+# POX_CLANG 故意给成「两个词」，和 CI 上的缺省值 "xcrun clang" 同形（曾因把它当成一个命令名而 command not found）
+THEOS="$stub/theos" POX_CLANG="$tc/clang -Qunused-arguments" POX_LIPO="$tc/lipo" POX_SDK="$theos_real/sdks/iPhoneOS16.5.sdk" \
 POX_EXTRA_CFLAGS="-include $stub/uikit26.h -Wno-deprecated-declarations" \
 POX_EXTRA_LDFLAGS="--ld-path=$tc/ld" \
 bash "$root/tools/manual-build.sh" "$stub/out" 2>&1 | grep -v "^wsl\|localhost" | grep -i "error\|warning: .*\(PO\|unused\)\|manual-build\|个源文件\|PullOverX.*\(dylib\|bundle\)\|^-\|^d" | head -60
