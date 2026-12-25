@@ -9,6 +9,7 @@
 #import "POApplicationHelper.h"
 
 #import <dlfcn.h>
+#import <mach-o/dyld.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -333,7 +334,7 @@ static NSString *PODiagnosticSelfPath(void) {
     if (![identifier containsString:watched]) {
         return;
     }
-    NSString *line = [NSString stringWithFormat:@"ctx=%@ -> %@", context ? NSStringFromClass(context.class) : @"-",
+    NSString *line = [NSString stringWithFormat:@"ctx=%@ -> %@", context ? NSStringFromClass(object_getClass(context)) : @"-",
                       [self describeSettings:settings]];
     @synchronized (shared) {
         NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
@@ -391,7 +392,7 @@ static NSString *PODiagnosticSelfPath(void) {
         watched = shared->_watchedBundleId;
     }
     POLOG(@"[native] %@ 目标=%@ 来源=%@ 前台=%@ 监视中=%@",
-          NSStringFromClass(transitionRequest.class), targets, source,
+          NSStringFromClass(object_getClass(transitionRequest)), targets, source,
           [POApplicationHelper frontMostBundleId], watched);
     [self watchBundleId:targets.firstObject reason:@"native"];
 }
@@ -410,7 +411,7 @@ static NSString *PODiagnosticSelfPath(void) {
 
 + (void)noteApplicationExit:(id)application context:(id)context {
     NSString *bundleId = PODiagnosticBundleIdentifier(application);
-    POLOG(@"[exit] %@ context=%@", bundleId, context ? NSStringFromClass(context.class) : @"(nil)");
+    POLOG(@"[exit] %@ context=%@", bundleId, context ? NSStringFromClass(object_getClass(context)) : @"(nil)");
     POHostDiagnostics *shared = PODiagnosticShared();
     @synchronized (shared) {
         if ([shared->_watchedBundleId isEqualToString:bundleId]) {

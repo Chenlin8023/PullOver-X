@@ -1,0 +1,13 @@
+#!/bin/bash
+# 冒充 xcodebuild：仓库自带的 roothide.sh 只认参数里的 CONFIGURATION_BUILD_DIR=...，
+# 这里把它截下来交给 manual-build.sh，其余参数忽略。CI 备用路线专用，平时不挂到 PATH 上。
+set -euo pipefail
+here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+out=""
+for arg in "$@"; do
+    case "$arg" in
+        CONFIGURATION_BUILD_DIR=*) out="${arg#CONFIGURATION_BUILD_DIR=}" ;;
+    esac
+done
+[[ -n "$out" ]] || { echo "xcodebuild-shim: 参数里没有 CONFIGURATION_BUILD_DIR" >&2; exit 2; }
+exec bash "$here/../manual-build.sh" "$out"

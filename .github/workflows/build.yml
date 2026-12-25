@@ -1,6 +1,9 @@
 name: build-deb
 
-# 推 diag/** 、enhance/** 分支或手动触发：macOS + 官方 Xcode 工具链打 roothide（arm64e）包，产物过终审闸门。
+# 推 diag/** 、enhance/** 分支：macOS + 官方 Xcode 工具链打 roothide（arm64e）包，产物过终审闸门。
+# 手动触发可选路线：
+#   xcode-27  原生 xcodebuild（Xcode 27.2，与上游发布包同工具链）——默认
+#   fallback  旧镜像 Xcode 26.3 手工编译（tools/manual-build.sh）——xcode-27 机器抢不到时用
 # 发版/上源不在这里——这里只出实机测试包。
 
 on:
@@ -11,18 +14,25 @@ on:
     paths-ignore:
       - "**.md"
   workflow_dispatch:
+    inputs:
+      route:
+        description: "构建路线：xcode-27 = 原生 xcodebuild；fallback = Xcode 26.3 手工编译（旧镜像，机器好抢）"
+        type: choice
+        options: [xcode-27, fallback]
+        default: xcode-27
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: build roothide deb (Xcode toolchain -> real arm64e)
-    # 工程文件是 Xcode 27.2 的新格式（无 pbxproj），Xcode 27 镜像自带 27.2（/Applications/Xcode_27.2.app）
-    runs-on: xcode-27
+    name: build roothide deb (${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback') && 'Xcode 26.3 manual clang' || 'Xcode 27.2 xcodebuild' }})
+    # 工程文件是 Xcode 27.2 的新格式（无 pbxproj），原生路线要 Xcode 27.2（/Applications/Xcode_27.2.app）
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback') && 'macos-15-intel' || 'xcode-27' }}
     env:
       THEOS: ${{ github.workspace }}/theos
       COPYFILE_DISABLE: "1"
+      POX_USE_SHIM: ${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback') && '1' || '' }}
     steps:
       - uses: actions/checkout@v4
 
@@ -34,7 +44,11 @@ jobs:
 
       - name: Select Xcode
         run: |
-          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          if [ "${POX_USE_SHIM}" = 1 ]; then
+            sudo xcode-select -s /Applications/Xcode_26.3.app/Contents/Developer
+          else
+            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          fi
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
