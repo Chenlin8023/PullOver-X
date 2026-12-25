@@ -26,6 +26,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # 产物名不许带 /（分支名 diag/1 里有）→ 换成 -
+      - name: Artifact name
+        id: meta
+        if: always()
+        run: echo "name=PullOverX-$(echo "$GITHUB_REF_NAME" | tr '/' '-')-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
       - name: Select Xcode
         run: |
           sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
@@ -56,7 +62,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: PullOverX-${{ github.ref_name }}-${{ github.run_number }}
+          name: ${{ steps.meta.outputs.name }}
           path: |
             packages/*.deb
             packages/SHA256SUMS
