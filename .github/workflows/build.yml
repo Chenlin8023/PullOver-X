@@ -1,0 +1,64 @@
+name: build-deb
+
+# 推 diag/** 、enhance/** 分支或手动触发：macOS + 官方 Xcode 工具链打 roothide（arm64e）包，产物过终审闸门。
+# 发版/上源不在这里——这里只出实机测试包。
+
+on:
+  push:
+    branches:
+      - "diag/**"
+      - "enhance/**"
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build roothide deb (Xcode toolchain -> real arm64e)
+    # 工程文件是 Xcode 27.2 的新格式（无 pbxproj），Xcode 27 镜像自带 27.2（/Applications/Xcode_27.2.app）
+    runs-on: xcode-27
+    env:
+      THEOS: ${{ github.workspace }}/theos
+      COPYFILE_DISABLE: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install build deps
+        run: |
+          set -u
+          for i in 1 2 3; do
+            if brew install dpkg make ldid; then break; fi
+            echo "brew attempt $i failed; retrying in 30s"
+            sleep 30
+            [ "$i" = 3 ] && exit 1
+          done
+          command -v dpkg-deb >/dev/null || { echo "dpkg-deb missing"; exit 1; }
+          command -v gmake >/dev/null || { echo "gmake missing"; exit 1; }
+          command -v ldid >/dev/null || { echo "ldid missing"; exit 1; }
+          python3 --version
+
+      - name: Setup theos (roothide fork) + AltList stub
+        run: bash tools/ci-setup-theos.sh "$THEOS"
+
+      - name: Build and audit
+        run: bash tools/ci-build.sh
+
+      - name: Upload deb
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PullOverX-${{ github.ref_name }}-${{ github.run_number }}
+          path: |
+            packages/*.deb
+            packages/SHA256SUMS
+            build.log
+          if-no-files-found: error

@@ -4,6 +4,8 @@
 
 #import "POApplicationHelper.h"
 #import "POCameraGrantState.h"
+#import "POHostDiagnostics.h"
+#import "POLog.h"
 
 
 static const CFTimeInterval kPOOwnedSceneCapabilityWindow = 1.0;
@@ -25,6 +27,8 @@ static const CFTimeInterval kPOOwnedSceneFallbackProcessDrainDelay = 0.12;
 @property (nonatomic, weak) FBScene *ownedSceneCandidate;
 @property (nonatomic, assign) CFTimeInterval ownedSceneCandidateActivationTime;
 @property (nonatomic, assign) BOOL systemDefaultFallbackActive;
+// 诊断用：本次激活起点（systemUptime）。
+@property (nonatomic, assign) CFTimeInterval diagnosticActivationStartedAt;
 - (BOOL)shouldFallbackOwnedSceneCandidateForBundleId:(NSString *)bundleId
                                           generation:(NSUInteger)generation;
 - (void)fallbackOwnedSceneCandidateToSystemDefaultForBundleId:(NSString *)bundleId
@@ -177,12 +181,18 @@ static const CFTimeInterval kPOOwnedSceneFallbackProcessDrainDelay = 0.12;
     }
 
     NSUInteger generation = [self beginGenerationForBundleId:bundleId activationRequested:YES];
+    self.diagnosticActivationStartedAt = NSProcessInfo.processInfo.systemUptime;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         if ([self isCurrentGeneration:generation bundleId:bundleId] && self.state != POHostSessionStateLive) {
+            POLOG(@"[session] 看门狗超时（12s）%@ state=%ld 快照：%@", bundleId, (long)self.state,
+                  [POHostDiagnostics describeScene:[self.manager diagnosticSnapshotForBundleId:bundleId][@"scene"]]);
             [self failToHostBundleId:bundleId frontmost:NO generation:generation];
         }
     });
     BOOL requiresOwnedScene = [self.manager requiresOwnedHostedSceneForBundleId:bundleId];
+    POLOG(@"[session] activate %@ gen=%lu 独占路径=%d 同一预备延续=%d 预热命中=%d 已请求过启动=%d 可复用场景=%d",
+          bundleId, (unsigned long)generation, requiresOwnedScene, continuingSamePrepare, prewarmIsFresh,
+          preparationAlreadyRequested, reusablePreparedScene != nil);
 
     [self.manager prepareHostingIntentForBundleId:bundleId];
 
@@ -233,6 +243,8 @@ static const CFTimeInterval kPOOwnedSceneFallbackProcessDrainDelay = 0.12;
 }
 
 - (void)releaseActiveSessionPreservingPresentationDiscardOwnedScene:(BOOL)discardOwnedScene {
+    POLOG(@"[session] 释放会话 discard=%d state=%ld active=%@", discardOwnedScene, (long)self.state,
+          self.manager.activeHostedBundleId);
     self.state = POHostSessionStateReleasing;
     [self beginGenerationForBundleId:nil activationRequested:NO];
     self.preparedScene = nil;
@@ -297,6 +309,8 @@ static const CFTimeInterval kPOOwnedSceneFallbackProcessDrainDelay = 0.12;
     self.state = POHostSessionStatePreparing;
     self.preparationRequestedForGeneration = YES;
     self.probeScheduleIndex = 0;
+    POLOG(@"[fallback] %@ 独占场景 %@ 秒内未证明可用 → 放弃并回退系统默认场景", bundleId,
+          @(kPOOwnedSceneCapabilityWindow));
 
     [self.manager abandonOwnedHostedSceneForBundleId:bundleId];
 
@@ -353,6 +367,8 @@ static const CFTimeInterval kPOOwnedSceneFallbackProcessDrainDelay = 0.12;
 
     FBScene *scene = [self.manager probeSceneForBundleId:bundleId];
     if (requiresOwnedScene && scene && ![self.manager isOwnedHostedScene:scene bundleId:bundleId]) {
+        POLOG(@"[probe] %@ 找到场景但不是独占场景，按独占路径要求弃用：%@", bundleId,
+              [POHostDiagnostics describeScene:scene]);
         scene = nil;
     }
     if (!scene && self.activationRequested && requiresOwnedScene && !requiresProcessFirstOwnedScene) {
@@ -383,8 +399,14 @@ static const CFTimeInterval kPOOwnedSceneFallbackProcessDrainDelay = 0.12;
         self.preparedScene = nil;
         self.state = POHostSessionStateWaitingForScene;
         if (self.activationRequested) {
+            POLOG(@"[probe] %@ +%0.0fms 等待场景：running=%d 回退到系统默认=%d 探测序号=%lu 已重试启动=%d",
+                  bundleId,
+                  (NSProcessInfo.processInfo.systemUptime - self.diagnosticActivationStartedAt) * 1000.0,
+                  [self.manager isProcessRunningForBundleId:bundleId], self.systemDefaultFallbackActive,
+                  (unsigned long)self.probeScheduleIndex, self.retriedLaunch);
             if (!self.retriedLaunch && self.probeScheduleIndex >= 7 && ![self.manager isProcessRunningForBundleId:bundleId]) {
                 self.retriedLaunch = YES;
+                POLOG(@"[probe] %@ 约 1 秒后进程仍未运行 → 重试启动（回退模式=%d）", bundleId, self.systemDefaultFallbackActive);
                 if (self.systemDefaultFallbackActive) {
                     [self.manager requestCrossOrientationSystemDefaultScenePreparationForBundleId:bundleId];
                 } else {
@@ -397,6 +419,9 @@ static const CFTimeInterval kPOOwnedSceneFallbackProcessDrainDelay = 0.12;
     }
 
     if (self.preparedScene != scene) {
+        POLOG(@"[probe] %@ +%0.0fms 找到场景：%@", bundleId,
+              (NSProcessInfo.processInfo.systemUptime - self.diagnosticActivationStartedAt) * 1000.0,
+              [POHostDiagnostics describeScene:scene]);
         self.preparedScene = scene;
     }
 
@@ -458,6 +483,10 @@ static const CFTimeInterval kPOOwnedSceneFallbackProcessDrainDelay = 0.12;
     BOOL leaseActive = [self.manager isForegroundLeaseActiveForScene:self.preparedScene
                                                              bundleId:bundleId
                                                            generation:generation];
+    POLOG(@"[commit] %@ gen=%lu 已有租约=%d owned=%d 提交后租约生效=%d 回退模式=%d",
+          bundleId, (unsigned long)generation, alreadyActiveLease,
+          [self.manager isOwnedHostedScene:self.preparedScene bundleId:bundleId], leaseActive,
+          self.systemDefaultFallbackActive);
     if (leaseActive && !self.systemDefaultFallbackActive &&
         [self.manager isOwnedHostedScene:self.preparedScene bundleId:bundleId]) {
         if (self.ownedSceneCandidate != self.preparedScene ||
@@ -483,6 +512,8 @@ static const CFTimeInterval kPOOwnedSceneFallbackProcessDrainDelay = 0.12;
 
 - (void)failToHostBundleId:(NSString *)bundleId frontmost:(BOOL)frontmost generation:(NSUInteger)generation {
     if (![self isCurrentGeneration:generation bundleId:bundleId]) return;
+    POLOG(@"[session] 托管失败 %@ frontmost=%d +%0.0fms", bundleId, frontmost,
+          (NSProcessInfo.processInfo.systemUptime - self.diagnosticActivationStartedAt) * 1000.0);
     [self releaseActiveSessionPreservingPresentationDiscardOwnedScene:YES];
     [self.delegate hostSessionController:self didFailToHostBundleId:bundleId frontmost:frontmost];
 }
@@ -523,6 +554,9 @@ static const CFTimeInterval kPOOwnedSceneFallbackProcessDrainDelay = 0.12;
     if (self.state != POHostSessionStateLive) {
         POSetCameraForegroundGrantBundleIdentifier(bundleId);
         self.state = POHostSessionStateLive;
+        POLOG(@"[session] %@ 进入 Live（ +%0.0fms）场景=%@", bundleId,
+              (NSProcessInfo.processInfo.systemUptime - self.diagnosticActivationStartedAt) * 1000.0,
+              [POHostDiagnostics describeScene:scene]);
     }
     self.probeToken += 1;
 
@@ -561,6 +595,7 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:(NSString *)bundleId
     }
 
     BOOL wasLive = self.state == POHostSessionStateLive;
+    POLOG(@"[session] %@ 场景失效 wasLive=%d 回退模式=%d", bundleId, wasLive, self.systemDefaultFallbackActive);
     if (!wasLive && !self.systemDefaultFallbackActive &&
         [self.manager requiresOwnedHostedSceneForBundleId:bundleId]) {
         [self fallbackOwnedSceneCandidateToSystemDefaultForBundleId:bundleId

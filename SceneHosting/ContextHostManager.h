@@ -50,6 +50,8 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:(NSString *)bundleId
 + (id)primePendingSceneRemnantSettings:(id)settings remnant:(id)remnant;
 + (void)completePendingSceneRemnantReconnect:(FBScene *)scene;
 -(FBScene *)probeSceneForBundleId:(NSString *)bundleId;
+// 只读诊断快照（pid / 场景对象），供 POHostDiagnostics 采样；不产生任何副作用。
+-(NSDictionary *)diagnosticSnapshotForBundleId:(NSString *)bundleId;
 -(BOOL)isProcessRunningForBundleId:(NSString *)bundleId;
 -(int)processIdentifierForBundleId:(NSString *)bundleId;
 -(UIInterfaceOrientation)preferredHostedInterfaceOrientationForBundleId:(NSString *)bundleId;

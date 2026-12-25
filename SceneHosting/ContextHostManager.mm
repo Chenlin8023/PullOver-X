@@ -2,6 +2,8 @@
 #import "POSplitSessionController.h"
 #import "POApplicationHelper.h"
 #import "POCameraGrantState.h"
+#import "POHostDiagnostics.h"
+#import "POLog.h"
 #import "FBSOrientationObserver.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
@@ -1306,12 +1308,33 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
     }
     FBScene *scene = [self sceneForBundleId:bundleId];
     if (scene && [scene respondsToSelector:@selector(isValid)] && ![(id)scene isValid]) {
+        POLOG(@"[probe-scene] %@ 找到的场景已失效：%@", bundleId,
+              [POHostDiagnostics describeScene:scene]);
         return nil;
+    }
+    if (!scene) {
+        [POHostDiagnostics noteSceneInventoryForBundleId:bundleId];
     }
     if (scene) {
         [self.bootstrappedProcessPIDs removeObjectForKey:bundleId];
     }
     return scene;
+}
+
+// 只读：不调用 probeSceneForBundleId:（它会顺带丢弃失效的独占场景）。
+-(NSDictionary *)diagnosticSnapshotForBundleId:(NSString *)bundleId{
+    NSMutableDictionary *snapshot = [NSMutableDictionary dictionary];
+    snapshot[@"bundle"] = bundleId;
+    snapshot[@"pid"] = @([self pidForBundleId:bundleId]);
+    @try {
+        FBScene *scene = [self canonicalDefaultSceneForBundleId:bundleId] ?: [self sceneForBundleId:bundleId];
+        if (scene) {
+            snapshot[@"scene"] = scene;
+        }
+    } @catch (NSException *exception) {
+        snapshot[@"note"] = [NSString stringWithFormat:@"读取异常：%@", exception.name];
+    }
+    return snapshot;
 }
 
 -(BOOL)isProcessRunningForBundleId:(NSString *)bundleId{
@@ -1359,10 +1382,10 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
 
         FBProcessManager *processManager = [FBProcessManager sharedInstance];
         id process = nil;
+        NSError *error = nil;
         SEL modernBootstrapSelector = NSSelectorFromString(@"_bootstrapProcessWithExecutionContext:synchronously:error:");
         SEL legacyBootstrapSelector = NSSelectorFromString(@"_bootstrapProcessWithIdentity:executionContext:");
         if ([processManager respondsToSelector:modernBootstrapSelector]) {
-            NSError *error = nil;
             BOOL synchronousBootstrap =
                 NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 15;
             process = ((id (*)(id, SEL, id, BOOL, NSError **))objc_msgSend)(
@@ -1371,6 +1394,10 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
             process = ((id (*)(id, SEL, id, id))objc_msgSend)(
                 processManager, legacyBootstrapSelector, identity, context);
         }
+        POLOG(@"[bootstrap] %@ 自举进程：modern=%d legacy=%d process=%@ error=%@",
+              bundleId, [processManager respondsToSelector:modernBootstrapSelector],
+              [processManager respondsToSelector:legacyBootstrapSelector],
+              process ? NSStringFromClass(object_getClass(process)) : @"(nil)", error);
 
         int pid = 0;
         SEL pidSelector = NSSelectorFromString(@"pid");
@@ -1389,7 +1416,10 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
                 self.ownedHostedProcessPID = pid;
             }
         }
+        POLOG(@"[bootstrap] %@ 结果 pid=%d 记账=%@", bundleId, pid,
+              self.bootstrappedProcessPIDs[bundleId]);
     } @catch (NSException *exception) {
+        POLOG(@"[bootstrap] %@ 异常：%@ %@", bundleId, exception.name, exception.reason);
     }
 }
 
@@ -1399,10 +1429,34 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
         return;
     }
     if ([self requiresOwnedHostedSceneForBundleId:bundleId]) {
+        POLOG(@"[prepare] %@ 走独占场景路径（先自举进程）", bundleId);
         [self requestProcessBootstrapForBundleId:bundleId];
         return;
     }
+    POLOG(@"[prepare] %@ 走系统默认场景路径（挂起启动）", bundleId);
     [self requestSystemDefaultScenePreparationForBundleId:bundleId];
+}
+
+// 以原方式调用 launchApplicationWithIdentifier:suspended:，顺带记录返回值（返回类型不是 BOOL 时只记录不取值）。
+static BOOL POSuspendedLaunchWithIdentifier(NSString *bundleId) {
+    UIApplication *application = UIApplication.sharedApplication;
+    SEL launchSelector = @selector(launchApplicationWithIdentifier:suspended:);
+    NSMethodSignature *signature = [application methodSignatureForSelector:launchSelector];
+    const char *returnType = signature ? signature.methodReturnType : NULL;
+    // BOOL 在不同 ABI 下编码为 B 或 c。
+    BOOL returnsBool = returnType && (returnType[0] == 'B' || returnType[0] == 'c');
+    POLOG(@"[launch] %@ suspended=YES responds=%d retType=%s running=%d", bundleId,
+          [application respondsToSelector:launchSelector],
+          returnType ? returnType : "(无签名)",
+          [[ContextHostManager sharedInstance] isProcessRunningForBundleId:bundleId]);
+    if (!returnsBool) {
+        [application launchApplicationWithIdentifier:bundleId suspended:YES];
+        POLOG(@"[launch] %@ 已调用（返回类型非 BOOL，无返回值可记）", bundleId);
+        return YES;
+    }
+    BOOL launched = ((BOOL (*)(id, SEL, id, BOOL))objc_msgSend)(application, launchSelector, bundleId, YES);
+    POLOG(@"[launch] %@ 返回 %d", bundleId, launched);
+    return launched;
 }
 
 -(void)requestSystemDefaultScenePreparationForBundleId:(NSString *)bundleId{
@@ -1414,7 +1468,7 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
         self.pendingRemnantReconnectBundleId = nil;
         self.remnantReconnectClaimBundleId = nil;
     }
-    [[UIApplication sharedApplication] launchApplicationWithIdentifier:bundleId suspended:YES];
+    POSuspendedLaunchWithIdentifier(bundleId);
 }
 
 -(void)requestCrossOrientationSystemDefaultScenePreparationForBundleId:(NSString *)bundleId{
@@ -1423,7 +1477,8 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
         return;
     }
     [self prepareHostingIntentForBundleId:bundleId];
-    [[UIApplication sharedApplication] launchApplicationWithIdentifier:bundleId suspended:YES];
+    POLOG(@"[launch] %@ 跨方向回退：挂起启动", bundleId);
+    POSuspendedLaunchWithIdentifier(bundleId);
 }
 
 -(void)prepareHostingIntentForBundleId:(NSString *)bundleId{
@@ -1487,6 +1542,9 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
     }
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 26 &&
         ![self isProcessRunningForBundleId:bundleId]) {
+        if ([POLog shouldLog:[@"createScene." stringByAppendingString:bundleId] interval:2.0]) {
+            POLOG(@"[createScene] %@ 进程未运行，暂不能自建独占场景", bundleId);
+        }
         return nil;
     }
     if (self.ownedHostedScene && [self.ownedHostedBundleId isEqualToString:bundleId]) {
@@ -1508,6 +1566,7 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
 
     UIInterfaceOrientation orientation = [self preferredHostedInterfaceOrientationForBundleId:bundleId];
     if (!POIsConcreteInterfaceOrientation(orientation)) {
+        POLOG(@"[createScene] %@ 取不到确定的方向，放弃", bundleId);
         return nil;
     }
 
@@ -1540,6 +1599,7 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
                 NSProcessInfo.processInfo.operatingSystemVersion.majorVersion == 15 && canonicalDefault;
             self.ownedHostedSceneCapabilityProven = NO;
             self.ownedHostedProcessPID = 0;
+            POLOG(@"[createScene] %@ 采用系统已有的默认场景（客户端方向兼容）", bundleId);
             return existingScene;
         }
 
@@ -1586,6 +1646,7 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
         FBScene *scene = [[FBSceneManager sharedInstance] createSceneWithDefinition:definition
                                                                   initialParameters:parameters];
         if (!scene) {
+            POLOG(@"[createScene] %@ FBSceneManager 建场景返回 nil", bundleId);
             return nil;
         }
         self.ownedHostedScene = scene;
@@ -1598,8 +1659,11 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
         NSNumber *bootstrappedPID = self.bootstrappedProcessPIDs[bundleId];
         int currentPID = [self pidForBundleId:bundleId];
         self.ownedHostedProcessPID = bootstrappedPID.intValue == currentPID ? currentPID : 0;
+        POLOG(@"[createScene] %@ 新建独占场景 pid=%d bootstrapped=%@ %@", bundleId, currentPID,
+              bootstrappedPID, [POHostDiagnostics describeScene:scene]);
         return scene;
     } @catch (NSException *exception) {
+        POLOG(@"[createScene] %@ 异常：%@ %@", bundleId, exception.name, exception.reason);
         return nil;
     }
 }
@@ -1613,9 +1677,11 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
     }
     if ([self requiresOwnedHostedSceneForBundleId:bundleId] &&
         ![self isCanonicalDefaultScene:scene bundleId:bundleId]) {
+        POLOG(@"[activate] 拒绝 %@：独占场景路径但不是规范默认场景", bundleId);
         return;
     }
     if ([scene respondsToSelector:@selector(isValid)] && ![(id)scene isValid]) {
+        POLOG(@"[activate] 拒绝 %@：场景已失效", bundleId);
         return;
     }
 
@@ -1658,7 +1724,8 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
         return;
     }
 
-    if (self.isForegroundLeaseActive) {
+    BOOL leaseWasActive = self.isForegroundLeaseActive;
+    if (leaseWasActive) {
         [self releaseForegroundLeaseForTargetSwitch];
     } else {
         [self releaseProcessAssertion];
@@ -1699,6 +1766,11 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
     self.hostedInterfaceOrientation = POIsConcreteInterfaceOrientation(activationTargetOrientation)
         ? activationTargetOrientation
         : self.activeSurfaceSourceOrientation;
+    POLOG(@"[activate] %@ gen=%lu 此前有租约=%d owned=%d 规范默认=%d 前台=%@ 激活前{%@} 视口=%.0fx%.0f",
+          bundleId, (unsigned long)generation, leaseWasActive, scene == self.ownedHostedScene,
+          [self isCanonicalDefaultScene:scene bundleId:bundleId], [POApplicationHelper frontMostBundleId],
+          [POHostDiagnostics describeScene:scene], self.windowGeometry.portraitViewport.width,
+          self.windowGeometry.portraitViewport.height);
 
     BOOL restoringRetainedRuntimeContract =
         POIsConcreteInterfaceOrientation(self.hostedInterfaceOrientation) &&
@@ -1721,6 +1793,7 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
             activationClientSettings,
             self.hostedInterfaceOrientation);
     if (needsForegroundReconciliation) {
+        POLOG(@"[activate] %@ 需要前台对齐（客户端方向与宿主方向不同类）", bundleId);
         __weak typeof(self) weakSelf = self;
         [self mutateSettingsForScene:scene withBlock:^(id settings){
             if ([settings respondsToSelector:@selector(setForeground:)]) {
@@ -1735,6 +1808,7 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
                 strongSelf.hostedScene != scene ||
                 strongSelf.activeLeaseGeneration != generation ||
                 ![strongSelf.hostedBundleId isEqualToString:bundleId]) {
+                POLOG(@"[activate] 对齐完成但租约已变，放弃 %@", bundleId);
                 return;
             }
             [strongSelf finishForegroundActivationForScene:scene
@@ -1754,6 +1828,7 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
         !self.isForegroundLeaseActive || self.hostedScene != scene ||
         self.activeLeaseGeneration != generation ||
         ![self.hostedBundleId isEqualToString:bundleId]) {
+        POLOG(@"[activate] finish 放弃 %@（租约已变）", bundleId);
         return;
     }
 
@@ -1761,6 +1836,9 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
     [self ensureLeaseResourcesForScene:scene bundleId:bundleId generation:generation];
 
     FBSceneLayerManager *layerManager = [self layerManagerForScene:scene];
+    POLOG(@"[activate] finish %@ layerManager=%d hostManager=%d 断言=%d{%@}",
+          bundleId, layerManager != nil, [self hostManagerForScene:scene] != nil,
+          self.processAssertion != nil, [POHostDiagnostics describeScene:scene]);
     if (layerManager) {
         [self observeLayerManager:layerManager];
         [self publishUpdatedSceneStacks];
@@ -1864,6 +1942,7 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
         return;
     }
 
+    POLOG(@"[relinquish] %@ 归还规范默认场景的缓存（不再视为独占）", bundleId);
     self.ownedHostedScene = nil;
     self.ownedHostedBundleId = nil;
     self.ownedHostedProcessPID = 0;
@@ -1929,7 +2008,11 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
         ((void (*)(id, SEL))objc_msgSend)(scene, invalidateSelector);
     }
     if (ownedProcessPID > 0 && [self pidForBundleId:bundleId] == ownedProcessPID) {
+        POLOG(@"[abandon] %@ 丢弃独占场景 → SIGKILL pid=%d", bundleId, ownedProcessPID);
         kill(ownedProcessPID, SIGKILL);
+    } else {
+        POLOG(@"[abandon] %@ 丢弃独占场景（不杀进程：ownedPID=%d 现pid=%d）", bundleId, ownedProcessPID,
+              [self pidForBundleId:bundleId]);
     }
 }
 
@@ -1937,6 +2020,17 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
                                       discardOwnedScene:(BOOL)discardOwnedScene{
     FBScene *scene = self.hostedScene;
     NSString *hostedId = [self.hostedBundleId copy];
+    if (hostedId.length == 0) {
+        // 空释放很频繁（空闲时的兜底调用），只在偶发时留一条。
+        if ([POLog shouldLog:@"release.noop" interval:10.0]) {
+            POLOG(@"[release] 空释放（当前没有租约）force=%d discard=%d", forceBackgroundFormerHost, discardOwnedScene);
+        }
+    } else {
+        POLOG(@"[release] %@ 开始 force=%d discard=%d owned=%d 断言=%d 前台=%@ 释放前{%@}",
+              hostedId, forceBackgroundFormerHost, discardOwnedScene, scene == self.ownedHostedScene,
+              self.processAssertion != nil, [POApplicationHelper frontMostBundleId],
+              [POHostDiagnostics describeScene:scene]);
+    }
     self.ios26HostedContentRecoveryPending = NO;
     self.ios26HostedContentRecoveryToken += 1;
     self.ios26HostedContentAwaitingInvalidation = NO;
@@ -1955,6 +2049,9 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
     }
     BOOL ownsScene = scene && scene == self.ownedHostedScene;
     BOOL restoreGeometry = self.windowGeometry.portraitViewport.width > 0;
+    POLOG(@"[release] %@ ownsScene=%d restoreGeometry=%d 已发布宿主栈=%@",
+          hostedId, ownsScene, restoreGeometry,
+          [POHostDiagnostics describeViewChain:self.publishedSceneStack]);
     UIEdgeInsets originalInsets = self.portraitViewportInsets;
     int ownedProcessPID = ownsScene ? self.ownedHostedProcessPID : 0;
     POSetCameraForegroundGrantBundleIdentifier(nil);
@@ -1984,6 +2081,7 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
          forceBackgroundFormerHost || discardOwnedScene);
     BOOL restoredSystemSnapshot = shouldRestoreSystemSnapshot &&
         [self restoreSystemHostedSettingsSnapshotIfPossibleForScene:scene];
+    POLOG(@"[release] %@ 快照还原：need=%d done=%d", hostedId, shouldRestoreSystemSnapshot, restoredSystemSnapshot);
     if (shouldRestoreSystemSnapshot && !restoredSystemSnapshot) {
         [self restoreSystemInterfaceOrientationForScene:scene bundleId:hostedId];
     }
@@ -1992,7 +2090,11 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
     BOOL hostedIsFrontmost = hostedId.length > 0 && frontId.length > 0 &&
         ([hostedId isEqualToString:frontId] || [frontId isEqualToString:hostedId]);
     if (scene && (ownsScene || forceBackgroundFormerHost || !hostedIsFrontmost)) {
+        POLOG(@"[release] %@ 把场景置回后台", hostedId);
         [self setForeground:NO forScene:scene];
+    } else {
+        POLOG(@"[release] %@ 不置后台（场景为空或 App 正在前台）scene=%d frontmost=%d", hostedId,
+              scene != nil, hostedIsFrontmost);
     }
     if (ownsScene && !discardOwnedScene && restoreGeometry) {
         [self mutateSettingsForScene:scene withBlock:^(id settings) {
@@ -2027,9 +2129,14 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
                 ((void (*)(id, SEL))objc_msgSend)(scene, invalidateSelector);
             }
             if (ownedProcessPID > 0 && [self pidForBundleId:hostedId] == ownedProcessPID) {
+                POLOG(@"[release] %@ 非规范独占场景被丢弃 → SIGKILL pid=%d", hostedId, ownedProcessPID);
                 kill(ownedProcessPID, SIGKILL);
             }
         }
+    }
+    if (hostedId.length > 0) {
+        POLOG(@"[release] %@ 完成 释放后{%@}", hostedId, [POHostDiagnostics describeScene:scene]);
+        [POHostDiagnostics watchBundleId:hostedId reason:@"release"];
     }
 }
 
@@ -2569,6 +2676,9 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
 }
 
 - (void)setForeground:(BOOL)foreground forScene:(FBScene *)scene{
+    POLOG(@"[settings] %@ foreground=%d lease=%d hosted=%d 写入前{%@}",
+          scene.identifier, foreground, self.isForegroundLeaseActive, scene == self.hostedScene,
+          [POHostDiagnostics describeSettings:scene.settings]);
     [self mutateSettingsForScene:scene withBlock:^(id settings){
         if (foreground && self.isForegroundLeaseActive && scene == self.hostedScene) {
             UIInterfaceOrientation sourceOrientation = [self hostedPresentationSourceOrientation];
@@ -2812,6 +2922,7 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
     dispatch_async(dispatch_get_main_queue(), ^{
         if (scene == self.hostedScene && self.isForegroundLeaseActive &&
             generation == self.activeLeaseGeneration && ![scene.settings isForeground]) {
+            POLOG(@"[settings] 系统把托管场景置为后台，重新拉回前台 %@", [scene identifier]);
             [self setForeground:YES forScene:scene];
         }
     });
@@ -3274,6 +3385,17 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
     return sceneStack;
 }
 
+// 诊断：发布门控的早退原因只在变化时记录（publishUpdatedSceneStacks 在主线程调用）。
+static void PONotePublishGate(NSString *bundleId, NSString *reason) {
+    static NSString *lastKey;
+    NSString *key = [NSString stringWithFormat:@"%@|%@", bundleId, reason];
+    if ([key isEqualToString:lastKey]) {
+        return;
+    }
+    lastKey = key;
+    POLOG(@"[publish] %@ 暂不发布：%@", bundleId, reason);
+}
+
 - (void)publishUpdatedSceneStacks{
     if (!self.isForegroundLeaseActive) {
         return;
@@ -3285,6 +3407,7 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
     }
     BOOL sceneValid = ![scene respondsToSelector:@selector(isValid)] || [(id)scene isValid];
     if (!sceneValid) {
+        PONotePublishGate(self.hostedBundleId, @"场景已失效");
         id<ContextHostManagerExternalSceneDelegate> delegate = self.sceneDelegate;
         if ([delegate respondsToSelector:@selector(contextManager:sceneDidBecomeInvalid:hostGeneration:)]) {
             dispatch_async(dispatch_get_main_queue(), ^{
@@ -3298,6 +3421,7 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
         return;
     }
     if (![self isHostedGeometryReadyForScene:scene bundleId:self.hostedBundleId]) {
+        PONotePublishGate(self.hostedBundleId, @"几何未就绪（方向不同类）");
         return;
     }
 
@@ -3306,10 +3430,20 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
         self.ownedHostedSceneCapabilityProven = YES;
     }
     if (!hasRenderableMainLayer) {
+        PONotePublishGate(self.hostedBundleId, [NSString stringWithFormat:@"没有可渲染主图层 %@", [POHostDiagnostics describeScene:scene]]);
         return;
     }
     if (![self isHostedSceneContentReadyForPublication:scene]) {
+        PONotePublishGate(self.hostedBundleId, [NSString stringWithFormat:@"contentState≠2 %@", [POHostDiagnostics describeScene:scene]]);
         return;
+    }
+    {
+        static NSUInteger lastPublishedGeneration;
+        if (lastPublishedGeneration != generation) {
+            lastPublishedGeneration = generation;
+            POLOG(@"[publish] %@ gen=%lu 首次发布 {%@}", self.hostedBundleId, (unsigned long)generation,
+                  [POHostDiagnostics describeScene:scene]);
+        }
     }
     if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 26 &&
         self.ios26HostedContentRecoveryPending) {
@@ -3459,6 +3593,8 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:self.hostedBundleId
     }
     int pid = [self pidForBundleId:bundleId];
     if (pid <= 0) {
+        POLOG(@"[assertion] %@ 取不到 pid，未申请防挂起断言（进程=%d）", bundleId,
+              [self isProcessRunningForBundleId:bundleId]);
         return;
     }
 
@@ -3466,6 +3602,8 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:self.hostedBundleId
     Class attrClass = NSClassFromString(@"RBSLegacyAttribute");
     Class assertionClass = NSClassFromString(@"RBSAssertion");
     if (!targetClass || !attrClass || !assertionClass) {
+        POLOG(@"[assertion] RBS 类缺失 target=%d attr=%d assertion=%d", targetClass != nil, attrClass != nil,
+              assertionClass != nil);
         return;
     }
 
@@ -3482,11 +3620,13 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:self.hostedBundleId
                                                         attributes:attr ? @[attr] : @[]];
         NSError *error = nil;
         BOOL acquired = [assertion acquireWithError:&error];
+        POLOG(@"[assertion] %@ pid=%d acquire=%d error=%@", bundleId, pid, acquired, error);
         if (acquired) {
             [self releaseProcessAssertion];
             self.processAssertion = assertion;
         }
-    } @catch (__unused NSException *exception) {
+    } @catch (NSException *exception) {
+        POLOG(@"[assertion] %@ 异常：%@ %@", bundleId, exception.name, exception.reason);
     }
 }
 
@@ -3494,6 +3634,7 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:self.hostedBundleId
     id assertion = self.processAssertion;
     self.processAssertion = nil;
     if (assertion && [assertion respondsToSelector:@selector(invalidate)]) {
+        POLOG(@"[assertion] 作废防挂起断言");
         @try {
             [assertion invalidate];
         } @catch (__unused NSException *exception) {
