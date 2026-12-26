@@ -14,6 +14,8 @@
 #import "QuickSwitchHorizontalBarView.h"
 #import "POPPath.h"
 #import "POLocalization.h"
+#import "POHostDiagnostics.h"
+#import "POLog.h"
 #import <objc/message.h>
 #include <stdlib.h>
 #define HANDLE_EDGE_GAP 5
@@ -101,6 +103,7 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
     UIPanGestureRecognizer *panelBackdropPanGestureRecognizer;
     UIView *shadowView;
     UIView *keyboardZoomContainer;
+    UIButton *panelCloseButton;
     UIView *cantHostCanvas;
     UIImageView *cantHostIconView;
     UILabel *cantHostLabel;
@@ -315,6 +318,30 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
 
     [keyboardZoomContainer addSubview:self.contentView];
 
+    // fix.2 长按关闭按钮（MilkyWay 红按钮同款机制）：点按=收起浮窗；长按 0.5s=杀死托管的 App
+    //（SIGKILL + 摘出保活池）——保活池里的 App 不出现在多任务里，没有这个就没法彻底关闭。
+    panelCloseButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    panelCloseButton.backgroundColor = [UIColor systemRedColor];
+    panelCloseButton.layer.cornerRadius = 12;
+    panelCloseButton.layer.cornerCurve = kCACornerCurveContinuous;
+    panelCloseButton.tintColor = UIColor.whiteColor;
+    UIImage *closeGlyph = [UIImage systemImageNamed:@"xmark"];
+    if (!closeGlyph) {
+        closeGlyph = [UIImage systemImageNamed:@"multiply"];
+    }
+    [panelCloseButton setImage:closeGlyph forState:UIControlStateNormal];
+    panelCloseButton.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    [panelCloseButton addTarget:self
+                         action:@selector(panelCloseButtonDidTap)
+               forControlEvents:UIControlEventTouchUpInside];
+    UILongPressGestureRecognizer *closeLongPress = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self action:@selector(panelCloseButtonDidLongPress:)];
+    closeLongPress.minimumPressDuration = 0.5;
+    closeLongPress.allowableMovement = 12;
+    [panelCloseButton addGestureRecognizer:closeLongPress];
+    panelCloseButton.hidden = YES;
+    [keyboardZoomContainer addSubview:panelCloseButton];
+
     NSString *savedPinnedBundleId = [[NSUserDefaults standardUserDefaults] stringForKey:@"lastPinnedBundleId"];
     if ([POApplicationHelper isUserFacingApplicationBundleId:savedPinnedBundleId]) {
         pinnedBundleId = savedPinnedBundleId;
@@ -427,6 +454,11 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
 
     if (!CGSizeEqualToSize(lastLaidOutSize, self.view.bounds.size)) {
         [self applyLayoutPreservingHandlePosition:YES];
+    }
+    if (panelCloseButton) {
+        // 关闭按钮贴在卡片右上角（随卡片缩放；keyboardZoomContainer 的 bounds 即卡片区域）
+        CGRect card = keyboardZoomContainer.bounds;
+        panelCloseButton.frame = CGRectMake(CGRectGetMaxX(card) - 34, 8, 26, 26);
     }
     [self reconcilePresentedContainerGeometry];
 }
@@ -632,6 +664,13 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
     }
     if (hitsHandle) return self.handle;
 
+    // 诊断：面板已收起时若仍返回非把手视图，等于拦下了本该落到下层 App 的触摸。
+    UIView *(^finish)(UIView *) = ^(UIView *view) {
+        if (panelState == POPanelStateClosed && view && view != self.handle) {
+            [POHostDiagnostics noteClosedPanelHitTest:view interactionMode:(NSInteger)[self currentInteractionMode]];
+        }
+        return view;
+    };
     UIView *candidate = [self.view hitTest:pointInView withEvent:event];
     if (candidate && candidate != self.view && candidate != scrollView &&
         candidate != quickSwitchInteractionOverlayView && candidate != panelBackdropView &&
@@ -639,7 +678,7 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
         for (UIView *view = candidate; view; view = view.superview) {
             if (view == keyboardZoomContainer || view == self.contentView ||
                 view == self.quickSwitchTableView || view == quickSwitchHorizontalBarView) {
-                return candidate;
+                return finish(candidate);
             }
             if (view == self.view) {
                 break;
@@ -649,9 +688,9 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
 
     switch ([self currentInteractionMode]) {
         case POInteractionModeQuickSwitchModal:
-            return quickSwitchBackdropView;
+            return finish(quickSwitchBackdropView);
         case POInteractionModeDrawerModal:
-            return panelBackdropView;
+            return finish(panelBackdropView);
         case POInteractionModeSplitPassthrough:
         default:
             return nil;
@@ -1070,6 +1109,32 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
         presentationRetainedAfterRelease = NO;
         retainedPresentationProcessPID = 0;
     }
+    POLOG(@"[panel] 收起后保留活画面=%d app=%@ pid=%d 视图链=%@",
+          presentationRetainedAfterRelease, presentationBundleId, retainedPresentationProcessPID,
+          [POHostDiagnostics describeViewChain:contextView]);
+}
+
+// fix.1 拆宿主视图：收起后把留活的整条宿主栈从窗口里摘掉（场景层宿主视图不再参与渲染 / 命中测试）。
+// 收起后触摸失灵 + 屏闪的实机日志把嫌疑钉在这条残留栈上；快照图（UIImageView）保留用于秒开过渡，
+// 热场景重开时由 cleanUpSubviews + 重建宿主视图走原有路径。
+-(void)discardRetainedHostedPresentation{
+    UIView *oldContextView = contextView;
+    presentationRetainedAfterRelease = NO;
+    retainedPresentationProcessPID = 0;
+    if (!oldContextView) {
+        POLOG(@"[panel] 收起后拆宿主视图：无宿主栈可拆");
+        return;
+    }
+    POLOG(@"[panel] 收起后拆宿主视图 视图链=%@", [POHostDiagnostics describeViewChain:oldContextView]);
+    [[ContextHostManager sharedInstance] invalidateIOS26PresentationContainersInSceneStack:oldContextView];
+    [oldContextView removeFromSuperview];
+    contextView = nil;
+    presentationBundleId = nil;
+    presentationSceneIdentity = nil;
+    presentationCanvasSize = CGSizeZero;
+    presentationOrientation = UIInterfaceOrientationUnknown;
+    presentationSourceCanvasSize = CGSizeZero;
+    presentationSourceOrientation = UIInterfaceOrientationUnknown;
 }
 
 -(BOOL)hasLiveRetainedPresentationForBundleId:(NSString *)bundleId{
@@ -1752,6 +1817,9 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
 }
 
 -(void)finishPanelSnapToOpenState:(BOOL)shouldOpen{
+    POLOG(@"[panel] 动画结束 shouldOpen=%d app=%@ session=%ld contextView=%@",
+          shouldOpen, hostSession.activeBundleId, (long)hostSession.state,
+          [POHostDiagnostics describeViewChain:contextView]);
     scrollSnapAnimationInProgress = NO;
     interactiveHostIntentIssued = NO;
     interactiveHostResumeRequired = NO;
@@ -1759,6 +1827,7 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
     if (shouldOpen) {
         panelState = POPanelStateOpen;
         keyboardZoomContainer.hidden = NO;
+        panelCloseButton.hidden = NO;
         if (presentationSnapshotView && !presentationSnapshotView.hidden &&
             hostSession.state == POHostSessionStateLive) {
             [self schedulePresentationSnapshotRetirementForBundleId:hostSession.requestedBundleId
@@ -1771,6 +1840,7 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
     } else {
         [scrollView setContentOffset:CGPointZero animated:NO];
         [self hidePresentationContainer];
+        panelCloseButton.hidden = YES;
         shadowView.layer.shadowOpacity = 0;
         POQuickSwitchLayoutMode previousLayoutMode = [self currentQuickSwitchLayoutMode];
         CGFloat inheritedHandleScreenY = NAN;
@@ -1811,7 +1881,11 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
                 return;
             }
             [self capturePresentationSnapshotIfPossible];
-            [self retainPresentationAfterReleaseIfPossible];
+            if ([[POApplicationHelper settings][@"teardownHostViewsOnCollapse"] boolValue]) {
+                [self discardRetainedHostedPresentation];
+            } else {
+                [self retainPresentationAfterReleaseIfPossible];
+            }
             [self->hostSession releaseActiveSessionPreservingPresentation];
             [[POSplitSessionController sharedInstance] end];
         });
@@ -2568,6 +2642,7 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
         panelState == POPanelStateOpening || panelState == POPanelStateOpen) {
         return;
     }
+    POLOG(@"[panel] 打开 app=%@ 前台=%@", pinnedBundleId, [POApplicationHelper frontMostBundleId]);
     deferredOpenGeneration += 1;
     [self cancelAutoNubTimer];
     [self removeKeyboardZoomSuspension:POKeyboardZoomSuspensionClosing];
@@ -2587,6 +2662,7 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
     if (panelState == POPanelStateClosed || panelState == POPanelStateClosing) {
         return;
     }
+    POLOG(@"[panel] 收起 app=%@ 菜单在场=%d", hostSession.activeBundleId, presentedQuickSwitchMenu != nil);
     deferredOpenGeneration += 1;
     [self addKeyboardZoomSuspension:POKeyboardZoomSuspensionClosing];
     [self dismissPresentedQuickSwitchMenuImmediately];
@@ -2611,6 +2687,7 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
             [self resetAutoNubTimerWithMinimumDelay:PO_HANDLE_GUARD_MINIMUM_REVEAL_DURATION];
             return;
         }
+        POLOG(@"[action] 点把手打开 app=%@", pinnedBundleId);
         [self open];
         return;
     }
@@ -3104,6 +3181,8 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
     NSString *activeHostedBundleId = [ContextHostManager activeHostedBundleId];
     BOOL targetIsCurrentHostedApp = activeHostedBundleId.length > 0 &&
         [activeHostedBundleId isEqualToString:bundleId];
+    POLOG(@"[takeover] 原生打开 %@：当前托管=%@ 就是它=%d panelState=%ld", bundleId, activeHostedBundleId,
+          targetIsCurrentHostedApp, (long)panelState);
 
     deferredOpenGeneration += 1;
     [[POSplitSessionController sharedInstance] end];
@@ -3129,7 +3208,12 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
         }
         [self hidePresentationContainer];
         shadowView.layer.shadowOpacity = 0;
-        [self retainPresentationAfterReleaseIfPossible];
+        if ([[POApplicationHelper settings][@"teardownHostViewsOnCollapse"] boolValue]) {
+            // 原生接管前必须把残留宿主栈拆掉——它叠在全屏 App 上面会吃触摸、并触发屏闪（实机日志实锤）。
+            [self discardRetainedHostedPresentation];
+        } else {
+            [self retainPresentationAfterReleaseIfPossible];
+        }
     }
 
     if (activeHostedBundleId.length == 0) {
@@ -3503,6 +3587,7 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
 }
 
 -(void)cleanUpSubviews{
+    POLOG(@"[panel] cleanUpSubviews 旧宿主栈=%@", [POHostDiagnostics describeViewChain:contextView]);
     keyboardNotificationState = POKeyboardNotificationStateUnknown;
     hostedKeyboardLayerPresent = NO;
     keyboardHideAnimationInFlight = NO;
@@ -3538,7 +3623,33 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
     }
 }
 
--(void)forceCloseAndReleaseImmediately{
+#pragma mark - 关闭按钮（fix.2：点按收起，长按杀后台）
+
+-(void)panelCloseButtonDidTap{
+    if (panelState == POPanelStateClosed) {
+        return;
+    }
+    POLOG(@"[panel] 关闭按钮点按 → 收起");
+    [self snapPanelToOpenState:NO];
+}
+
+-(void)panelCloseButtonDidLongPress:(UILongPressGestureRecognizer *)gesture{
+    if (gesture.state != UIGestureRecognizerStateBegan) {
+        return;
+    }
+    NSString *bundleId = hostSession.activeBundleId ?: presentationBundleId;
+    if (bundleId.length == 0) {
+        POLOG(@"[kill] 长按关闭按钮：当前没有托管 App，忽略");
+        return;
+    }
+    POLOG(@"[kill] 长按关闭按钮 → 杀死 %@", bundleId);
+    BOOL killed = [[ContextHostManager sharedInstance] terminateAppForBundleId:bundleId];
+    if (killed) {
+        [self forceCloseAndReleaseImmediately];
+    }
+}
+
+-(void)forceCloseAndReleaseImmediately{    POLOG(@"[panel] 强制关闭并释放 app=%@ panelState=%ld", hostSession.activeBundleId, (long)panelState);
     deferredOpenGeneration += 1;
     [self cancelAutoNubTimer];
     scrollSnapAnimationInProgress = NO;

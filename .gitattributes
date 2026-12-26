@@ -1,0 +1,2 @@
+# shell 脚本强制 LF（CRLF 的维护脚本 / 构建脚本在 macOS、WSL 上直接跑不起来）
+*.sh text eol=lf

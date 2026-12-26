@@ -102,6 +102,14 @@
     },
     {
       "kind": "group",
+      "path": "Diagnostics",
+      "children": [
+        { "path": "POHostDiagnostics.h" },
+        { "path": "POHostDiagnostics.mm", "target-membership": [ "PullOverX/compile-sources" ] }
+      ]
+    },
+    {
+      "kind": "group",
       "path": "Shared",
       "children": [
         { "path": "POApplicationHelper.h" },
@@ -121,6 +129,8 @@
             "PullOverXPreferences/compile-sources"
           ]
         },
+        { "path": "POLog.h" },
+        { "path": "POLog.m", "target-membership": [ "PullOverX/compile-sources" ] },
         { "path": "POWindowGeometry.h" },
         { "path": "POPPath.h" }
       ]

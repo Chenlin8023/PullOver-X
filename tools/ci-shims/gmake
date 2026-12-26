@@ -1,0 +1,5 @@
+#!/bin/bash
+# 冒充 gmake：macOS 自带 GNU make 3.81（/usr/bin/make），theos 明确支持它
+# （theos makefiles/master/rules.mk 注释：--output-sync was added in make 4.0; Xcode includes make 3.81）。
+# CI 不装 Homebrew 的 make，直接用系统的。
+exec /usr/bin/make "$@"

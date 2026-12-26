@@ -53,3 +53,28 @@
 "System Apps" = "System Apps";
 "Tap an app below to select" = "Tap an app below to select";
 "Search" = "Search";
+"Floating Window" = "Floating Window";
+"Keep Apps Alive When Collapsed" = "Keep Apps Alive When Collapsed";
+"Tear Down Host Views on Collapse" = "Tear Down Host Views on Collapse";
+"Left-handed Handle" = "Left-handed Handle";
+"Close Button" = "Close Button";
+"Enhanced Fork Source" = "Enhanced Fork Source";
+"Keep apps running in the background after the floating window is collapsed or switched away (true background, like MilkyWay). Apps stay alive until they are force-killed or exit on their own.
+Turn off to restore the original behavior (apps freeze on collapse)." = "Keep apps running in the background after the floating window is collapsed or switched away (true background, like MilkyWay). Apps stay alive until they are force-killed or exit on their own.
+Turn off to restore the original behavior (apps freeze on collapse).";
+"Remove the hidden hosting views when the window is collapsed or handed back to the system. Fixes the purple flash / dead touch after opening an app fullscreen.
+Turn off to restore the original behavior (the hidden host stack is kept for instant reopen)." = "Remove the hidden hosting views when the window is collapsed or handed back to the system. Fixes the purple flash / dead touch after opening an app fullscreen.
+Turn off to restore the original behavior (the hidden host stack is kept for instant reopen).";
+"Move the grabber to the other side of the screen.
+Same as the mirror button inside the floating menu." = "Move the grabber to the other side of the screen.
+Same as the mirror button inside the floating menu.";
+"Tap the red ✕ at the top-right of the floating window to collapse it.
+
+Long-press it (0.5s) to force-kill the app inside the window (SIGKILL) and remove it from the keep-alive pool — use this to fully close apps that never appear in the app switcher. Other kept-alive apps are not affected." = "Tap the red ✕ at the top-right of the floating window to collapse it.
+
+Long-press it (0.5s) to force-kill the app inside the window (SIGKILL) and remove it from the keep-alive pool — use this to fully close apps that never appear in the app switcher. Other kept-alive apps are not affected.";
+"This version was modified by mlgm based on PullOver Pro.
+
+Since 2026-12 maintained & enhanced by Chenlin: true-background keep-alive, host-view teardown, cold-start process resume, and the long-press kill button." = "This version was modified by mlgm based on PullOver Pro.
+
+Since 2026-12 maintained & enhanced by Chenlin: true-background keep-alive, host-view teardown, cold-start process resume, and the long-press kill button.";

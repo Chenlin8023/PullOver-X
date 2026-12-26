@@ -50,12 +50,16 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:(NSString *)bundleId
 + (id)primePendingSceneRemnantSettings:(id)settings remnant:(id)remnant;
 + (void)completePendingSceneRemnantReconnect:(FBScene *)scene;
 -(FBScene *)probeSceneForBundleId:(NSString *)bundleId;
+// 只读诊断快照（pid / 场景对象），供 POHostDiagnostics 采样；不产生任何副作用。
+-(NSDictionary *)diagnosticSnapshotForBundleId:(NSString *)bundleId;
 -(BOOL)isProcessRunningForBundleId:(NSString *)bundleId;
 -(int)processIdentifierForBundleId:(NSString *)bundleId;
 -(UIInterfaceOrientation)preferredHostedInterfaceOrientationForBundleId:(NSString *)bundleId;
 -(BOOL)requiresCrossOrientationHostingForBundleId:(NSString *)bundleId;
 -(BOOL)requiresOwnedHostedSceneForBundleId:(NSString *)bundleId;
 -(void)requestPreparationForBundleId:(NSString *)bundleId;
+-(void)resumeSuspendedLaunchForBundleId:(NSString *)bundleId;
+-(void)forceResumeSuspendedLaunchForBundleId:(NSString *)bundleId;
 -(void)requestSystemDefaultScenePreparationForBundleId:(NSString *)bundleId;
 -(void)requestCrossOrientationSystemDefaultScenePreparationForBundleId:(NSString *)bundleId;
 -(void)prepareHostingIntentForBundleId:(NSString *)bundleId;
@@ -79,10 +83,24 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:(NSString *)bundleId
 -(void)releaseForegroundLease;
 -(void)releaseForegroundLeaseDiscardingOwnedScene;
 -(void)releaseForegroundLeaseForTargetSwitch;
+-(void)releaseForegroundLeaseForExternalTakeover;
+// 场景是否已到可发布态（contentState==2；选择器缺失时视为就绪）。
+-(BOOL)isHostedSceneContentReadyForPublication:(FBScene *)scene;
+// 杀死 App（SIGKILL）并从保活池摘除——面板长按关闭按钮、冷启动卡死看门狗用。
+-(BOOL)terminateAppForBundleId:(NSString *)bundleId;
 -(void)invalidateIOS26PresentationContainersInSceneStack:(UIView *)sceneStack;
 -(void)refreshPresentationForCurrentOrientation;
 -(void)recoverIOS26HostedContentAfterOrientationChange;
 -(BOOL)isForegroundLeaseActiveForScene:(FBScene *)scene
                               bundleId:(NSString *)bundleId
                             generation:(NSUInteger)generation;
+
+#pragma mark - 收起后保活（fix.1）
+
+// 设置面板开关 keepAliveAfterCollapse（默认开）：收起浮窗后 App 继续「真后台」运行。
++ (BOOL)keepAliveAfterCollapseEnabled;
+// 把 App 从保活池里摘掉并作废其断言（显式关闭 / 进程退出 / 独占场景丢弃时调用）。
+-(void)dropKeepAliveForBundleId:(NSString *)bundleId;
+// 当前保活池内容（诊断用）。
+@property (nonatomic, copy, readonly) NSArray<NSString *> *keepAliveBundleIdentifiers;
 @end

@@ -1,0 +1,80 @@
+name: build-deb
+
+# 推 diag/** 、enhance/** 分支：macOS + 官方 Xcode 工具链打 roothide（arm64e）包，产物过终审闸门。
+# 手动触发可选路线（inputs.route）：
+#   xcode-27       原生 xcodebuild（Xcode 27.2，与上游发布包同工具链）——默认，推送触发也走这条
+#   fallback       macos-26 镜像（arm64，Xcode 26.6）手工编译 tools/manual-build.sh —— xcode-27 机器抢不到时用
+#   fallback-intel macos-15-intel 镜像（Xcode 26.3）手工编译 —— 机器最好抢
+# 不装任何 Homebrew 包：打包用 theos 自带 dm.pl（Perl，非 root 自动 root:wheel 属主），
+# gmake 用系统自带 GNU make 3.81（theos 明确支持），ldid 用不上（theos / 本工程都不调它）。
+# 发版/上源不在这里——这里只出实机测试包。
+
+on:
+  push:
+    branches:
+      - "diag/**"
+      - "enhance/**"
+    paths-ignore:
+      - "**.md"
+  workflow_dispatch:
+    inputs:
+      route:
+        description: "构建路线（见文件头注释）"
+        type: choice
+        options: [xcode-27, fallback, fallback-intel]
+        default: xcode-27
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build roothide deb (${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback' && 'Xcode 26.6 manual clang') || (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback-intel' && 'Xcode 26.3 manual clang') || 'Xcode 27.2 xcodebuild' }})
+    # 工程文件是 Xcode 27.2 的新格式（无 pbxproj），原生路线要 Xcode 27.2（/Applications/Xcode_27.2.app）
+    runs-on: ${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback' && 'macos-26') || (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback-intel' && 'macos-15-intel') || 'xcode-27' }}
+    env:
+      THEOS: ${{ github.workspace }}/theos
+      COPYFILE_DISABLE: "1"
+      XCODE_APP: ${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback' && '/Applications/Xcode_26.6.app') || (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback-intel' && '/Applications/Xcode_26.3.app') || '/Applications/Xcode_27.2.app' }}
+      POX_USE_SHIM: ${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback' && '1') || (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback-intel' && '1') || '' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # 产物名不许带 /（分支名 diag/1 里有）→ 换成 -
+      - name: Artifact name
+        id: meta
+        if: always()
+        run: echo "name=PullOverX-$(echo "$GITHUB_REF_NAME" | tr '/' '-')-${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Select Xcode
+        run: |
+          echo "route: xcode=$XCODE_APP shim='${POX_USE_SHIM}'"
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      # 不装任何 Homebrew 包（打包是 dm.pl、make 用系统 3.81、终审是纯 Python）——只核对工具在
+      - name: Tool check
+        run: |
+          for tool in perl make tar ar python3 shasum plutil codesign xcrun; do
+              command -v "$tool" >/dev/null || { echo "missing: $tool"; exit 1; }
+          done
+          make --version | head -1
+          python3 --version
+
+      - name: Setup theos (roothide fork) + AltList stub
+        run: bash tools/ci-setup-theos.sh "$THEOS"
+
+      - name: Build and audit
+        run: bash tools/ci-build.sh
+
+      - name: Upload deb
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.name }}
+          path: |
+            packages/*.deb
+            packages/SHA256SUMS
+            build.log
+          if-no-files-found: error

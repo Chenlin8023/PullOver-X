@@ -18,6 +18,8 @@
 #import "ContextHostManager.h"
 #import "POExternalActivationCoordinator.h"
 #import "POXExternalAPI.h"
+#import "POHostDiagnostics.h"
+#import "POLog.h"
 
 static POXWindow *window;
 static FBSOrientationObserver *POOrientationObserver;
@@ -388,6 +390,7 @@ static void POApplyOrdinarySettings(NSDictionary *settings, BOOL animateSideChan
     hasLastSide = YES;
     lastLeftHanded = leftHanded;
     if (sideChanged && animateSideChange && !window.hidden) {
+        POLOG(@"[settings] 左右手切换 → leftHanded=%d", leftHanded);
         CGFloat width = CGRectGetWidth(window.bounds);
         window.transform = CGAffineTransformTranslate(targetTransform, -width, 0);
         [UIView animateWithDuration:0.32
@@ -639,6 +642,8 @@ static BOOL POSettingsApplyScheduled;
 static void POApplyCurrentSettings(void) {
     POSettingsApplyScheduled = NO;
     [POApplicationHelper reloadSettings];
+    POLOG(@"[settings] 应用设置：enabled=%d leftHanded=%d",
+          [POApplicationHelper isEnabled], [[POApplicationHelper settings][@"leftHanded"] boolValue]);
     POReconcileCommittedInterfaceOrientation(0, YES);
 }
 
@@ -739,6 +744,9 @@ static void POHookSBMainWorkspaceHandleOpenApplicationRequest(id self, SEL _cmd,
     }
     id routedCompletion = [[POExternalActivationCoordinator sharedInstance]
         prepareOpenApplicationRequestIfNeeded:request completion:completion];
+    POLOG(@"[open] systemService 请求 class=%@ 前台=%@ 路由改写=%d",
+          NSStringFromClass(object_getClass(request)), [POApplicationHelper frontMostBundleId],
+          routedCompletion != completion);
     POOriginalSBMainWorkspaceHandleOpenApplicationRequest(self, _cmd, systemService, request,
                                                           routedCompletion ?: completion);
 }
@@ -747,6 +755,7 @@ static void POHookSBMainWorkspaceHandleTrustedOpenApplicationRequest(id self, SE
                                                                       id application, id options,
                                                                       id activationSettings, id origin,
                                                                       id result) {
+    [POHostDiagnostics noteTrustedOpenApplication:application options:options origin:origin];
     id routedResult = result;
     id shortcutOptions = [POXExternalAPI prepareShortcutOpenForApplication:application
                                                                    options:options
@@ -779,6 +788,7 @@ static void POHookSBMainWorkspaceHandleTrustedOpenApplicationRequest(id self, SE
 }
 
 static id POHookSBToAppsWorkspaceTransactionInit(id self, SEL _cmd, id transitionRequest) {
+    [POHostDiagnostics noteNativeTransition:transitionRequest];
     if (![POApplicationHelper isEnabled]) {
         return POOriginalSBToAppsWorkspaceTransactionInit(self, _cmd, transitionRequest);
     }
@@ -788,6 +798,7 @@ static id POHookSBToAppsWorkspaceTransactionInit(id self, SEL _cmd, id transitio
 }
 
 static id POHookSBAppToAppWorkspaceTransactionInit(id self, SEL _cmd, id transitionRequest) {
+    [POHostDiagnostics noteNativeTransition:transitionRequest];
     if (![POApplicationHelper isEnabled]) {
         return POOriginalSBAppToAppWorkspaceTransactionInit(self, _cmd, transitionRequest);
     }
@@ -842,6 +853,7 @@ static void _logos_method$_ungrouped$FBScene$updateSettings$withTransitionContex
     settings = [ContextHostManager prepareNativeSceneSettingsIfNeeded:settings
                                                               forScene:(FBScene *)self] ?: settings;
     if ([ContextHostManager shouldKeepForegroundForScene:(FBScene *)self]) {
+        [POHostDiagnostics noteSceneSettingsUpdate:(FBScene *)self settings:settings transitionContext:ctx];
         @try {
             id mutableSettings = [settings mutableCopy] ?: settings;
             if ([mutableSettings respondsToSelector:@selector(setForeground:)]) {
@@ -875,6 +887,7 @@ static void _logos_method$_ungrouped$FBScene$updateSettings$withTransitionContex
     settings = [ContextHostManager prepareNativeSceneSettingsIfNeeded:settings
                                                               forScene:(FBScene *)self] ?: settings;
     if ([ContextHostManager shouldKeepForegroundForScene:(FBScene *)self]) {
+        [POHostDiagnostics noteSceneSettingsUpdate:(FBScene *)self settings:settings transitionContext:ctx];
         @try {
             id mutableSettings = [settings mutableCopy] ?: settings;
             if ([mutableSettings respondsToSelector:@selector(setForeground:)]) {
@@ -1042,6 +1055,20 @@ static void PORegisterScreenBlankObserver(void) {
 
 #pragma mark - Hook registration
 
+static void (*POOriginalSBApplicationDidExitWithContext)(id, SEL, id);
+static void POHookSBApplicationDidExitWithContext(id self, SEL _cmd, id context) {
+    [POHostDiagnostics noteApplicationExit:self context:context];
+    // fix.1：进程退出 → 从收起保活池摘除并作废其断言（保活只针对还活着的 App）。
+    @try {
+        NSString *exitedBundleId = POApplicationIdentifier(self);
+        if (exitedBundleId.length > 0) {
+            [[ContextHostManager sharedInstance] dropKeepAliveForBundleId:exitedBundleId];
+        }
+    } @catch (__unused NSException *exception) {
+    }
+    POOriginalSBApplicationDidExitWithContext(self, _cmd, context);
+}
+
 static __attribute__((constructor)) void POInstallSpringBoardHooks(int __unused argc, char __unused **argv,
                                                                     char __unused **envp) {
     if (!objc_getClass("SpringBoard")) {
@@ -1153,8 +1180,17 @@ static __attribute__((constructor)) void POInstallSpringBoardHooks(int __unused 
         Class _logos_class$_ungrouped$SBHomeHardwareButton = objc_getClass("SBHomeHardwareButton");
         {
             MSHookMessageEx(_logos_class$_ungrouped$SBHomeHardwareButton, NSSelectorFromString(@"singlePressUp:"),
-                            (IMP)&_logos_method$_ungrouped$SBHomeHardwareButton$singlePressUp$,
-                            (IMP *)&_logos_orig$_ungrouped$SBHomeHardwareButton$singlePressUp$);
+                (IMP)&_logos_method$_ungrouped$SBHomeHardwareButton$singlePressUp$,
+                (IMP *)&_logos_orig$_ungrouped$SBHomeHardwareButton$singlePressUp$);
+        }
+        // 诊断：App 进程退出只记一行日志，原实现照常调用。
+        Class applicationClass = objc_getClass("SBApplication");
+        SEL didExitSelector = NSSelectorFromString(@"_didExitWithContext:");
+        if (applicationClass && [applicationClass instancesRespondToSelector:didExitSelector]) {
+            MSHookMessageEx(applicationClass, didExitSelector,
+                            (IMP)&POHookSBApplicationDidExitWithContext,
+                            (IMP *)&POOriginalSBApplicationDidExitWithContext);
         }
     }
+    [POHostDiagnostics start];
 }
