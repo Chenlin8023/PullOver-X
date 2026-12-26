@@ -210,9 +210,9 @@ static NSString *PODiagnosticSelfPath(void) {
     SEL backgroundedSelector = [settings respondsToSelector:NSSelectorFromString(@"isBackgrounded")]
         ? NSSelectorFromString(@"isBackgrounded")
         : NSSelectorFromString(@"backgrounded");
-    return [NSString stringWithFormat:@"fg=%d bg=%d deact=0x%llx orient=%ld devOrient=%ld frame=%.0f,%.0f %.0fx%.0f",
-            PODiagInteger(settings, NSSelectorFromString(@"isForeground")),
-            PODiagInteger(settings, backgroundedSelector),
+    return [NSString stringWithFormat:@"fg=%ld bg=%ld deact=0x%llx orient=%ld devOrient=%ld frame=%.0f,%.0f %.0fx%.0f",
+            (long)PODiagInteger(settings, NSSelectorFromString(@"isForeground")),
+            (long)PODiagInteger(settings, backgroundedSelector),
             PODiagUnsigned(settings, NSSelectorFromString(@"deactivationReasons")),
             (long)PODiagInteger(settings, NSSelectorFromString(@"interfaceOrientation")),
             (long)PODiagInteger(settings, NSSelectorFromString(@"deviceOrientation")),

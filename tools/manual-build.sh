@@ -60,7 +60,9 @@ compile() {
     done
 }
 
-# link <target> <product-relative-path> <kind: dylib|bundle> <install_name or -> <ldflags...>
+# link <target> <product-relative-path> <kind: dynamiclib|bundle> <install_name or -> <ldflags...>
+#   kind 必须是 clang 驱动层的旗标（-dynamiclib / -bundle）；ld64 的 -dylib 驱动不认，
+#   会退化成可执行文件链接然后报缺 _main（2026-12-26 fallback-intel 首轮实锤）。
 #   只喂 .o 时 clang 驱动不知道里面有 ObjC / C++，不会自动带 -lobjc / -lc++（xcodebuild 会）→ 显式给；
 #   -Wl,-dead_strip_dylibs 会把没用到的框架 / 库从依赖里去掉，和上游产物一致。
 link() {
@@ -98,10 +100,10 @@ for arch in "${archs[@]}"; do
     compile PullOverXPreferences "$arch" "${prefs_sources[@]}"
 done
 
-link PullOverX PullOverX.dylib dylib \
+link PullOverX PullOverX.dylib dynamiclib \
     '@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/PullOverX.dylib' \
     -lsubstrate -lroothide
-link PullOverXCamera PullOverXCamera.dylib dylib \
+link PullOverXCamera PullOverXCamera.dylib dynamiclib \
     '@loader_path/.jbroot/Library/MobileSubstrate/DynamicLibraries/PullOverXCamera.dylib' \
     -lsubstrate
 link PullOverXPreferences PullOverXPreferences.bundle/PullOverXPreferences bundle - \
