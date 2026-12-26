@@ -58,3 +58,29 @@
 "Tear Down Host Views on Collapse" = "收起时拆除宿主视图";
 "Left-handed Handle" = "左手模式（把手换边）";
 "Keep-alive lets collapsed apps keep running in the background. Tear-down removes the hidden hosting views on collapse (fixes the purple flash / dead touch after opening an app fullscreen). Handle side mirrors the button inside the floating menu." = "「真后台」：收起浮窗后 App 继续运行不冻结（等效 MilkyWay）。「拆除宿主视图」修复收起后全屏打开时的屏闪与触摸失灵。把手位置与浮窗菜单里的摆放切换等效。";
+"Close Button" = "关闭按钮";
+"Enhanced Fork Source" = "现维护者仓库（Chenlin）";
+"Keep apps running in the background after the floating window is collapsed or switched away (true background, like MilkyWay). Apps stay alive until they are force-killed or exit on their own.
+Turn off to restore the original behavior (apps freeze on collapse)." = "真后台（等效 MilkyWay）：收起浮窗或通过把手切到其他 App 后，被托管过的 App 继续在后台运行，直到被彻底关闭或自行退出。
+
+关闭此开关 = 恢复原版行为（收起/切换即冻结）。";
+"Remove the hidden hosting views when the window is collapsed or handed back to the system. Fixes the purple flash / dead touch after opening an app fullscreen.
+Turn off to restore the original behavior (the hidden host stack is kept for instant reopen)." = "收起浮窗或交给系统全屏打开时，把隐藏的宿主视图整条拆除。
+
+修复：收起后全屏打开 App 时的屏闪与触摸失灵。
+
+关闭此开关 = 恢复原版行为（保留隐藏宿主栈换秒开）。";
+"Move the grabber to the other side of the screen.
+Same as the mirror button inside the floating menu." = "把手换到屏幕另一侧。
+
+与浮窗菜单里的摆放切换等效。";
+"Tap the red ✕ at the top-right of the floating window to collapse it.
+
+Long-press it (0.5s) to force-kill the app inside the window (SIGKILL) and remove it from the keep-alive pool — use this to fully close apps that never appear in the app switcher. Other kept-alive apps are not affected." = "点按浮窗右上角的红色 ✕：收起浮窗。
+
+长按 0.5 秒：彻底关闭当前浮窗里的 App（SIGKILL）并从保活池摘除——保活池里的 App 不会出现在多任务里，这是唯一的彻底关闭入口；池里其他 App 不受影响，要关哪个就先把它调进浮窗再长按。";
+"This version was modified by mlgm based on PullOver Pro.
+
+Since 2026-12 maintained & enhanced by Chenlin: true-background keep-alive, host-view teardown, cold-start process resume, and the long-press kill button." = "本版本由 mlgm 基于 PullOver Pro 修改。
+
+2026-12 起由 Chenlin 维护并增强：真后台保活、宿主视图拆除、冷启动进程唤醒、长按关闭按钮。";

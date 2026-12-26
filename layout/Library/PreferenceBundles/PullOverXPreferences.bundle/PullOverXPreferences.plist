@@ -59,6 +59,9 @@
 			<string>setValue:forSpecifier:</string>
 			<key>get</key>
 			<string>getValueForSpecifier:</string>
+			<key>footerText</key>
+			<string>Keep apps running in the background after the floating window is collapsed or switched away (true background, like MilkyWay). Apps stay alive until they are force-killed or exit on their own.
+Turn off to restore the original behavior (apps freeze on collapse).</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -75,6 +78,9 @@
 			<string>setValue:forSpecifier:</string>
 			<key>get</key>
 			<string>getValueForSpecifier:</string>
+			<key>footerText</key>
+			<string>Remove the hidden hosting views when the window is collapsed or handed back to the system. Fixes the purple flash / dead touch after opening an app fullscreen.
+Turn off to restore the original behavior (the hidden host stack is kept for instant reopen).</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -91,6 +97,21 @@
 			<string>setValue:forSpecifier:</string>
 			<key>get</key>
 			<string>getValueForSpecifier:</string>
+			<key>footerText</key>
+			<string>Move the grabber to the other side of the screen.
+Same as the mirror button inside the floating menu.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>isStaticText</key>
+			<true/>
+			<key>label</key>
+			<string>Close Button</string>
+			<key>footerText</key>
+			<string>Tap the red ✕ at the top-right of the floating window to collapse it.
+
+Long-press it (0.5s) to force-kill the app inside the window (SIGKILL) and remove it from the keep-alive pool — use this to fully close apps that never appear in the app switcher. Other kept-alive apps are not affected.</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -575,7 +596,9 @@
 			<key>label</key>
 			<string>Currently Maintained</string>
 			<key>footerText</key>
-			<string>This version was modified by mlgm based on PullOver Pro.</string>
+			<string>This version was modified by mlgm based on PullOver Pro.
+
+Since 2026-12 maintained &amp; enhanced by Chenlin: true-background keep-alive, host-view teardown, cold-start process resume, and the long-press kill button.</string>
 		</dict>
 		<dict>
 			<key>cellClass</key>
@@ -584,6 +607,16 @@
 			<string>Current Version Source</string>
 			<key>url</key>
 			<string>https://github.com/mlgm66/PullOver-X</string>
+			<key>height</key>
+			<integer>44</integer>
+		</dict>
+		<dict>
+			<key>cellClass</key>
+			<string>POLinkCell</string>
+			<key>label</key>
+			<string>Enhanced Fork Source</string>
+			<key>url</key>
+			<string>https://github.com/Chenlin8023/PullOver-X</string>
 			<key>height</key>
 			<integer>44</integer>
 		</dict>
