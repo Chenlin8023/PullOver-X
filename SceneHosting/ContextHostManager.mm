@@ -746,7 +746,7 @@ static void PONormalizeIOS26PresentationContainerGeometry(UIView *container) {
 @property (nonatomic, assign) CFTimeInterval ios26HostedContentStableSince;
 @property (nonatomic, strong) NSMutableOrderedSet<NSString *> *keepAliveBundleIds;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, id> *keepAliveAssertions;
-@property (nonatomic, strong) NSMutableSet<NSNumber *> *resumedLaunchPIDs;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSNumber *> *resumeThrottle;
 @property (nonatomic, strong) dispatch_source_t keepAliveTimer;
 - (void)acquireProcessAssertionForBundleId:(NSString *)bundleId;
 - (void)releaseProcessAssertion;
@@ -1469,13 +1469,13 @@ static BOOL POSuspendedLaunchWithIdentifier(NSString *bundleId) {
     POLOG(@"[launch] %@ 返回 %d", bundleId, launched);
     if (launched) {
         // fix.1：挂起启动的进程必须有人 task_resume / SIGCONT 才会跑起来（否则场景永远 contentState=0）。
-        // 进程创建有延迟，分两次尝试；resumeSuspendedLaunchForBundleId: 按 pid 去重，重复调用无副作用。
+        // fix.2：除了启动后立刻试一次，托管期间 contentState 仍为 0 时探测循环会反复重试（1.5s 节流）。
         __weak ContextHostManager *manager = [ContextHostManager sharedInstance];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [manager resumeSuspendedLaunchForBundleId:bundleId];
         });
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.7 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
             [manager resumeSuspendedLaunchForBundleId:bundleId];
         });
@@ -1526,6 +1526,10 @@ static BOOL POSuspendedLaunchWithIdentifier(NSString *bundleId) {
     if (self.ownedHostedScene && ![self.ownedHostedBundleId isEqualToString:bundleId]) {
         NSString *oldBundleId = [self.ownedHostedBundleId copy];
         if ([self isCanonicalDefaultScene:self.ownedHostedScene bundleId:oldBundleId]) {
+            [self relinquishOwnedHostedSceneCacheForBundleId:oldBundleId];
+        } else if ([ContextHostManager keepAliveAfterCollapseEnabled]) {
+            // fix.2 保活开着：旧 App 换出独占场景时只放弃缓存引用，不 SIGKILL（进程继续保活）。
+            POLOG(@"[keepalive] %@ 独占场景换出：只弃缓存引用，不杀进程", oldBundleId);
             [self relinquishOwnedHostedSceneCacheForBundleId:oldBundleId];
         } else {
             [self abandonOwnedHostedSceneForBundleId:oldBundleId];
@@ -1912,7 +1916,9 @@ static BOOL POSuspendedLaunchWithIdentifier(NSString *bundleId) {
 }
 
 -(void)releaseForegroundLeaseForTargetSwitch{
-    [self releaseForegroundLeaseForceBackgroundFormerHost:YES discardOwnedScene:YES keepAlive:NO];
+    // fix.2：把手切换宿主 App 时，旧 App 也进保活池（不断言、不置后台）——
+    // fix.1 日志实锤：目标切换走 force 释放导致旧 App 冻结（「条件性真后台」的根源）。
+    [self releaseForegroundLeaseForceBackgroundFormerHost:YES discardOwnedScene:YES keepAlive:YES];
 }
 
 // 原生接管（点图标全屏打开正在托管的 App）：场景交给系统，但 App 继续留在保活池，
@@ -2144,7 +2150,9 @@ static BOOL POSuspendedLaunchWithIdentifier(NSString *bundleId) {
             [settings setSafeAreaInsetsPortrait:originalInsets];
         }];
     }
-    if (ownsScene && discardOwnedScene) {
+    // fix.2 保活时不丢弃独占场景（丢弃路径会 invalidate + SIGKILL，与保活矛盾）；
+    // 独占场景缓存交由激活路径按保活语义处理（只 relinquish 引用，不杀进程）。
+    if (ownsScene && discardOwnedScene && !keepAliveThisRelease) {
         BOOL canonicalDefault = [self isCanonicalDefaultScene:scene bundleId:hostedId];
         self.ownedHostedScene = nil;
         self.ownedHostedBundleId = nil;
@@ -3714,7 +3722,6 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:self.hostedBundleId
     if (!self.keepAliveBundleIds) {
         self.keepAliveBundleIds = [NSMutableOrderedSet orderedSet];
         self.keepAliveAssertions = [NSMutableDictionary dictionary];
-        self.resumedLaunchPIDs = [NSMutableSet set];
     }
     id previous = self.keepAliveAssertions[bundleId];
     if (previous && previous != self.processAssertion) {
@@ -3833,21 +3840,35 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:self.hostedBundleId
     }
 }
 
-// fix.1 冷启动关键步：suspended:YES 启动的进程是被内核挂起的，没人 task_resume 它就永远停在
+// fix.2 冷启动关键步：suspended:YES 启动的进程被内核挂起，没人 task_resume 它就永远停在
 // contentState=0（实机日志实锤：场景找到但 12s 看门狗超时「托管失败」）。
-// 这里用 MilkyWay 同款兜底：task_resume 优先，失败退 kill(pid, SIGCONT)；每个 pid 只做一次。
+// MilkyWay 同款兜底：task_resume 优先，失败退 kill(pid, SIGCONT)。
+// fix.2：从「每个 pid 只做一次」改成 1.5s 节流的重复唤醒——实锤里有 App 的场景先建出来、
+// 唤醒来晚一步导致 contentState 仍停在 0（概率性冷启动失败）；SIGCONT 对运行中的进程是无害空操作。
 - (void)resumeSuspendedLaunchForBundleId:(NSString *)bundleId{
     int pid = [self pidForBundleId:bundleId];
     if (pid <= 0) {
         return;
     }
-    if (!self.resumedLaunchPIDs) {
-        self.resumedLaunchPIDs = [NSMutableSet set];
+    if (!self.resumeThrottle) {
+        self.resumeThrottle = [NSMutableDictionary dictionary];
     }
-    if ([self.resumedLaunchPIDs containsObject:@(pid)]) {
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    NSNumber *pidKey = @(pid);
+    NSNumber *last = self.resumeThrottle[pidKey];
+    if (last && now - last.doubleValue < 1.5) {
         return;
     }
-    [self.resumedLaunchPIDs addObject:@(pid)];
+    self.resumeThrottle[pidKey] = @(now);
+    [self forceResumeSuspendedLaunchForBundleId:bundleId];
+}
+
+// 不节流的立即唤醒（看门狗终局一搏用）。
+- (void)forceResumeSuspendedLaunchForBundleId:(NSString *)bundleId{
+    int pid = [self pidForBundleId:bundleId];
+    if (pid <= 0) {
+        return;
+    }
     mach_port_t task = MACH_PORT_NULL;
     kern_return_t kr = task_for_pid(mach_task_self(), pid, &task);
     if (kr == KERN_SUCCESS && task != MACH_PORT_NULL) {
@@ -3862,6 +3883,22 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:self.hostedBundleId
     }
     int rc = kill(pid, SIGCONT);
     POLOG(@"[resume] %@ pid=%d SIGCONT=%d", bundleId, pid, rc);
+}
+
+// 杀死 App 并摘出保活池。返回是否真的发了 SIGKILL。
+- (BOOL)terminateAppForBundleId:(NSString *)bundleId{
+    if (bundleId.length == 0) {
+        return NO;
+    }
+    int pid = [self pidForBundleId:bundleId];
+    if (pid <= 0) {
+        POLOG(@"[kill] %@ 取不到 pid，未执行", bundleId);
+        return NO;
+    }
+    [self dropKeepAliveForBundleId:bundleId];
+    int rc = kill(pid, SIGKILL);
+    POLOG(@"[kill] %@ pid=%d SIGKILL=%d", bundleId, pid, rc);
+    return rc == 0;
 }
 
 static SBApplication *applicationForID(NSString *applicationID){

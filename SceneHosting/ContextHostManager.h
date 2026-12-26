@@ -58,6 +58,8 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:(NSString *)bundleId
 -(BOOL)requiresCrossOrientationHostingForBundleId:(NSString *)bundleId;
 -(BOOL)requiresOwnedHostedSceneForBundleId:(NSString *)bundleId;
 -(void)requestPreparationForBundleId:(NSString *)bundleId;
+-(void)resumeSuspendedLaunchForBundleId:(NSString *)bundleId;
+-(void)forceResumeSuspendedLaunchForBundleId:(NSString *)bundleId;
 -(void)requestSystemDefaultScenePreparationForBundleId:(NSString *)bundleId;
 -(void)requestCrossOrientationSystemDefaultScenePreparationForBundleId:(NSString *)bundleId;
 -(void)prepareHostingIntentForBundleId:(NSString *)bundleId;
@@ -82,6 +84,10 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:(NSString *)bundleId
 -(void)releaseForegroundLeaseDiscardingOwnedScene;
 -(void)releaseForegroundLeaseForTargetSwitch;
 -(void)releaseForegroundLeaseForExternalTakeover;
+// 场景是否已到可发布态（contentState==2；选择器缺失时视为就绪）。
+-(BOOL)isHostedSceneContentReadyForPublication:(FBScene *)scene;
+// 杀死 App（SIGKILL）并从保活池摘除——面板长按关闭按钮、冷启动卡死看门狗用。
+-(BOOL)terminateAppForBundleId:(NSString *)bundleId;
 -(void)invalidateIOS26PresentationContainersInSceneStack:(UIView *)sceneStack;
 -(void)refreshPresentationForCurrentOrientation;
 -(void)recoverIOS26HostedContentAfterOrientationChange;

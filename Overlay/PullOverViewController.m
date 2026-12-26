@@ -103,6 +103,7 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
     UIPanGestureRecognizer *panelBackdropPanGestureRecognizer;
     UIView *shadowView;
     UIView *keyboardZoomContainer;
+    UIButton *panelCloseButton;
     UIView *cantHostCanvas;
     UIImageView *cantHostIconView;
     UILabel *cantHostLabel;
@@ -317,6 +318,30 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
 
     [keyboardZoomContainer addSubview:self.contentView];
 
+    // fix.2 长按关闭按钮（MilkyWay 红按钮同款机制）：点按=收起浮窗；长按 0.5s=杀死托管的 App
+    //（SIGKILL + 摘出保活池）——保活池里的 App 不出现在多任务里，没有这个就没法彻底关闭。
+    panelCloseButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    panelCloseButton.backgroundColor = [UIColor systemRedColor];
+    panelCloseButton.layer.cornerRadius = 12;
+    panelCloseButton.layer.cornerCurve = kCACornerCurveContinuous;
+    panelCloseButton.tintColor = UIColor.whiteColor;
+    UIImage *closeGlyph = [UIImage systemImageNamed:@"xmark"];
+    if (!closeGlyph) {
+        closeGlyph = [UIImage systemImageNamed:@"multiply"];
+    }
+    [panelCloseButton setImage:closeGlyph forState:UIControlStateNormal];
+    panelCloseButton.imageView.contentMode = UIViewContentModeScaleAspectFit;
+    [panelCloseButton addTarget:self
+                         action:@selector(panelCloseButtonDidTap)
+               forControlEvents:UIControlEventTouchUpInside];
+    UILongPressGestureRecognizer *closeLongPress = [[UILongPressGestureRecognizer alloc]
+        initWithTarget:self action:@selector(panelCloseButtonDidLongPress:)];
+    closeLongPress.minimumPressDuration = 0.5;
+    closeLongPress.allowableMovement = 12;
+    [panelCloseButton addGestureRecognizer:closeLongPress];
+    panelCloseButton.hidden = YES;
+    [keyboardZoomContainer addSubview:panelCloseButton];
+
     NSString *savedPinnedBundleId = [[NSUserDefaults standardUserDefaults] stringForKey:@"lastPinnedBundleId"];
     if ([POApplicationHelper isUserFacingApplicationBundleId:savedPinnedBundleId]) {
         pinnedBundleId = savedPinnedBundleId;
@@ -429,6 +454,11 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
 
     if (!CGSizeEqualToSize(lastLaidOutSize, self.view.bounds.size)) {
         [self applyLayoutPreservingHandlePosition:YES];
+    }
+    if (panelCloseButton) {
+        // 关闭按钮贴在卡片右上角（随卡片缩放；keyboardZoomContainer 的 bounds 即卡片区域）
+        CGRect card = keyboardZoomContainer.bounds;
+        panelCloseButton.frame = CGRectMake(CGRectGetMaxX(card) - 34, 8, 26, 26);
     }
     [self reconcilePresentedContainerGeometry];
 }
@@ -1797,6 +1827,7 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
     if (shouldOpen) {
         panelState = POPanelStateOpen;
         keyboardZoomContainer.hidden = NO;
+        panelCloseButton.hidden = NO;
         if (presentationSnapshotView && !presentationSnapshotView.hidden &&
             hostSession.state == POHostSessionStateLive) {
             [self schedulePresentationSnapshotRetirementForBundleId:hostSession.requestedBundleId
@@ -1809,6 +1840,7 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
     } else {
         [scrollView setContentOffset:CGPointZero animated:NO];
         [self hidePresentationContainer];
+        panelCloseButton.hidden = YES;
         shadowView.layer.shadowOpacity = 0;
         POQuickSwitchLayoutMode previousLayoutMode = [self currentQuickSwitchLayoutMode];
         CGFloat inheritedHandleScreenY = NAN;
@@ -3591,8 +3623,33 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
     }
 }
 
--(void)forceCloseAndReleaseImmediately{
-    POLOG(@"[panel] 强制关闭并释放 app=%@ panelState=%ld", hostSession.activeBundleId, (long)panelState);
+#pragma mark - 关闭按钮（fix.2：点按收起，长按杀后台）
+
+-(void)panelCloseButtonDidTap{
+    if (panelState == POPanelStateClosed) {
+        return;
+    }
+    POLOG(@"[panel] 关闭按钮点按 → 收起");
+    [self snapPanelToOpenState:NO];
+}
+
+-(void)panelCloseButtonDidLongPress:(UILongPressGestureRecognizer *)gesture{
+    if (gesture.state != UIGestureRecognizerStateBegan) {
+        return;
+    }
+    NSString *bundleId = hostSession.activeBundleId ?: presentationBundleId;
+    if (bundleId.length == 0) {
+        POLOG(@"[kill] 长按关闭按钮：当前没有托管 App，忽略");
+        return;
+    }
+    POLOG(@"[kill] 长按关闭按钮 → 杀死 %@", bundleId);
+    BOOL killed = [[ContextHostManager sharedInstance] terminateAppForBundleId:bundleId];
+    if (killed) {
+        [self forceCloseAndReleaseImmediately];
+    }
+}
+
+-(void)forceCloseAndReleaseImmediately{    POLOG(@"[panel] 强制关闭并释放 app=%@ panelState=%ld", hostSession.activeBundleId, (long)panelState);
     deferredOpenGeneration += 1;
     [self cancelAutoNubTimer];
     scrollSnapAnimationInProgress = NO;

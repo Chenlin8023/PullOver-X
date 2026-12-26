@@ -183,11 +183,30 @@ static const CFTimeInterval kPOOwnedSceneFallbackProcessDrainDelay = 0.12;
     NSUInteger generation = [self beginGenerationForBundleId:bundleId activationRequested:YES];
     self.diagnosticActivationStartedAt = NSProcessInfo.processInfo.systemUptime;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        if ([self isCurrentGeneration:generation bundleId:bundleId] && self.state != POHostSessionStateLive) {
-            POLOG(@"[session] 看门狗超时（12s）%@ state=%ld 快照：%@", bundleId, (long)self.state,
-                  [POHostDiagnostics describeScene:[self.manager diagnosticSnapshotForBundleId:bundleId][@"scene"]]);
-            [self failToHostBundleId:bundleId frontmost:NO generation:generation];
+        if (![self isCurrentGeneration:generation bundleId:bundleId] || self.state == POHostSessionStateLive) {
+            return;
         }
+        // fix.2：终局一搏——最后一次强制唤醒，再给 2.5 秒；场景有起色就继续托管，看门狗顺延。
+        [self.manager forceResumeSuspendedLaunchForBundleId:bundleId];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (![self isCurrentGeneration:generation bundleId:bundleId] || self.state == POHostSessionStateLive) {
+                return;
+            }
+            FBScene *stuckScene = [self.manager diagnosticSnapshotForBundleId:bundleId][@"scene"];
+            BOOL contentNeverRendered = stuckScene != nil &&
+                ![self.manager isHostedSceneContentReadyForPublication:stuckScene];
+            POLOG(@"[session] 看门狗超时（12s+2.5s 终局一搏）%@ state=%ld 快照：%@", bundleId,
+                  (long)self.state, [POHostDiagnostics describeScene:stuckScene]);
+            [self failToHostBundleId:bundleId frontmost:NO generation:generation];
+            // fix.2：场景从头到尾没渲染过（冻结进程）→ 杀掉释放内存；这种 App 不会出现在
+            // 多任务里、用户没法手动关（实测反馈）。渲染过但托管失败的（另因）不杀。
+            if (contentNeverRendered) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    [self.manager terminateAppForBundleId:bundleId];
+                });
+            }
+        });
     });
     BOOL requiresOwnedScene = [self.manager requiresOwnedHostedSceneForBundleId:bundleId];
     POLOG(@"[session] activate %@ gen=%lu 独占路径=%d 同一预备延续=%d 预热命中=%d 已请求过启动=%d 可复用场景=%d",
@@ -401,6 +420,12 @@ static const CFTimeInterval kPOOwnedSceneFallbackProcessDrainDelay = 0.12;
     if (!scene && self.activationRequested && requiresOwnedScene &&
         [self.manager isProcessRunningForBundleId:bundleId]) {
         scene = [self.manager createHostedSceneForBundleId:bundleId];
+    }
+    // fix.2：场景在但 contentState 迟迟不前进（挂起进程没唤醒成功）→ 周期性再唤醒（1.5s 节流）。
+    if (scene && self.activationRequested &&
+        ![self.manager isHostedSceneContentReadyForPublication:scene] &&
+        NSProcessInfo.processInfo.systemUptime - self.diagnosticActivationStartedAt > 2.0) {
+        [self.manager resumeSuspendedLaunchForBundleId:bundleId];
     }
     if (!scene) {
         self.preparedScene = nil;
