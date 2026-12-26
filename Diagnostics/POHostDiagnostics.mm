@@ -13,7 +13,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
-NSString * const kPODiagnosticBuild = @"2.0.1+diag.1";
+NSString * const kPODiagnosticBuild = @"2.0.1+fix.1";
 
 static const NSTimeInterval kPODiagnosticWatchDuration = 25;
 static const NSUInteger kPODiagnosticSettingsLogLimit = 200;

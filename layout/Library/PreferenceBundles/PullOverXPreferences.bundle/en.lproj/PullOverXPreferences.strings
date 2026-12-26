@@ -53,3 +53,7 @@
 "System Apps" = "System Apps";
 "Tap an app below to select" = "Tap an app below to select";
 "Search" = "Search";
+"Floating Window" = "Floating Window";
+"Keep Apps Alive When Collapsed" = "Keep Apps Alive When Collapsed";
+"Tear Down Host Views on Collapse" = "Tear Down Host Views on Collapse";
+"Left-handed Handle" = "Left-handed Handle";

@@ -277,6 +277,8 @@ static id POSharedObjectForClass(Class cls) {
             @"quickSwitchAppSlots": @12,
             @"style": @"Recent Apps",
             @"leftHanded": @NO,
+            @"keepAliveAfterCollapse": @YES,
+            @"teardownHostViewsOnCollapse": @YES,
             @"hideOnScreenshot": @YES,
             @"hideLabels": @NO,
             @"handleSize": @34,

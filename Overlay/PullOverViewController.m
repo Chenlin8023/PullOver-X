@@ -1084,6 +1084,29 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
           [POHostDiagnostics describeViewChain:contextView]);
 }
 
+// fix.1 拆宿主视图：收起后把留活的整条宿主栈从窗口里摘掉（场景层宿主视图不再参与渲染 / 命中测试）。
+// 收起后触摸失灵 + 屏闪的实机日志把嫌疑钉在这条残留栈上；快照图（UIImageView）保留用于秒开过渡，
+// 热场景重开时由 cleanUpSubviews + 重建宿主视图走原有路径。
+-(void)discardRetainedHostedPresentation{
+    UIView *oldContextView = contextView;
+    presentationRetainedAfterRelease = NO;
+    retainedPresentationProcessPID = 0;
+    if (!oldContextView) {
+        POLOG(@"[panel] 收起后拆宿主视图：无宿主栈可拆");
+        return;
+    }
+    POLOG(@"[panel] 收起后拆宿主视图 视图链=%@", [POHostDiagnostics describeViewChain:oldContextView]);
+    [[ContextHostManager sharedInstance] invalidateIOS26PresentationContainersInSceneStack:oldContextView];
+    [oldContextView removeFromSuperview];
+    contextView = nil;
+    presentationBundleId = nil;
+    presentationSceneIdentity = nil;
+    presentationCanvasSize = CGSizeZero;
+    presentationOrientation = UIInterfaceOrientationUnknown;
+    presentationSourceCanvasSize = CGSizeZero;
+    presentationSourceOrientation = UIInterfaceOrientationUnknown;
+}
+
 -(BOOL)hasLiveRetainedPresentationForBundleId:(NSString *)bundleId{
     if (!presentationRetainedAfterRelease || retainedPresentationProcessPID <= 0 ||
         bundleId.length == 0 || ![presentationBundleId isEqualToString:bundleId]) {
@@ -1826,7 +1849,11 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
                 return;
             }
             [self capturePresentationSnapshotIfPossible];
-            [self retainPresentationAfterReleaseIfPossible];
+            if ([[POApplicationHelper settings][@"teardownHostViewsOnCollapse"] boolValue]) {
+                [self discardRetainedHostedPresentation];
+            } else {
+                [self retainPresentationAfterReleaseIfPossible];
+            }
             [self->hostSession releaseActiveSessionPreservingPresentation];
             [[POSplitSessionController sharedInstance] end];
         });
@@ -3149,7 +3176,12 @@ typedef NS_ENUM(NSUInteger, POHandlePanIntent) {
         }
         [self hidePresentationContainer];
         shadowView.layer.shadowOpacity = 0;
-        [self retainPresentationAfterReleaseIfPossible];
+        if ([[POApplicationHelper settings][@"teardownHostViewsOnCollapse"] boolValue]) {
+            // 原生接管前必须把残留宿主栈拆掉——它叠在全屏 App 上面会吃触摸、并触发屏闪（实机日志实锤）。
+            [self discardRetainedHostedPresentation];
+        } else {
+            [self retainPresentationAfterReleaseIfPossible];
+        }
     }
 
     if (activeHostedBundleId.length == 0) {

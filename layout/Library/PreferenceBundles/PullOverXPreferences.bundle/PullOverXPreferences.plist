@@ -40,6 +40,64 @@
 			<key>isStaticText</key>
 			<true/>
 			<key>label</key>
+			<string>Floating Window</string>
+			<key>footerText</key>
+			<string>Keep-alive lets collapsed apps keep running in the background. Tear-down removes the hidden hosting views on collapse (fixes the purple flash / dead touch after opening an app fullscreen). Handle side mirrors the button inside the floating menu.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>key</key>
+			<string>keepAliveAfterCollapse</string>
+			<key>label</key>
+			<string>Keep Apps Alive When Collapsed</string>
+			<key>defaults</key>
+			<string>com.mlgm.pulloverx</string>
+			<key>set</key>
+			<string>setValue:forSpecifier:</string>
+			<key>get</key>
+			<string>getValueForSpecifier:</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>key</key>
+			<string>teardownHostViewsOnCollapse</string>
+			<key>label</key>
+			<string>Tear Down Host Views on Collapse</string>
+			<key>defaults</key>
+			<string>com.mlgm.pulloverx</string>
+			<key>set</key>
+			<string>setValue:forSpecifier:</string>
+			<key>get</key>
+			<string>getValueForSpecifier:</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>key</key>
+			<string>leftHanded</string>
+			<key>label</key>
+			<string>Left-handed Handle</string>
+			<key>defaults</key>
+			<string>com.mlgm.pulloverx</string>
+			<key>set</key>
+			<string>setValue:forSpecifier:</string>
+			<key>get</key>
+			<string>getValueForSpecifier:</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>isStaticText</key>
+			<true/>
+			<key>label</key>
 			<string>QuickSwitch</string>
 			<key>footerText</key>
 			<string>Hold the grabber when closed to show the quickswitch menu. Slide up and down to select.</string>

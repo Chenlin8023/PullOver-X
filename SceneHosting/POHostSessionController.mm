@@ -261,7 +261,14 @@ static const CFTimeInterval kPOOwnedSceneFallbackProcessDrainDelay = 0.12;
 }
 
 - (void)releaseActiveSessionForExternalTakeoverPreservingPresentation {
-    [self releaseActiveSessionPreservingPresentationDiscardOwnedScene:YES];
+    // fix.1：原生接管走 keep-alive 路径——App 全屏交给系统，但继续留在保活池（回桌面后不被冻结）。
+    POLOG(@"[session] 释放会话 discard=1 state=%ld active=%@（原生接管保活）", (long)self.state,
+          self.manager.activeHostedBundleId);
+    self.state = POHostSessionStateReleasing;
+    [self beginGenerationForBundleId:nil activationRequested:NO];
+    self.preparedScene = nil;
+    [self.manager releaseForegroundLeaseForExternalTakeover];
+    self.state = POHostSessionStateIdle;
 }
 
 - (void)invalidate {

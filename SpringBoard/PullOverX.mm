@@ -1058,6 +1058,14 @@ static void PORegisterScreenBlankObserver(void) {
 static void (*POOriginalSBApplicationDidExitWithContext)(id, SEL, id);
 static void POHookSBApplicationDidExitWithContext(id self, SEL _cmd, id context) {
     [POHostDiagnostics noteApplicationExit:self context:context];
+    // fix.1：进程退出 → 从收起保活池摘除并作废其断言（保活只针对还活着的 App）。
+    @try {
+        NSString *exitedBundleId = POApplicationIdentifier(self);
+        if (exitedBundleId.length > 0) {
+            [[ContextHostManager sharedInstance] dropKeepAliveForBundleId:exitedBundleId];
+        }
+    } @catch (__unused NSException *exception) {
+    }
     POOriginalSBApplicationDidExitWithContext(self, _cmd, context);
 }
 

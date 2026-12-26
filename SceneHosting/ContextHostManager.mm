@@ -8,6 +8,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #include <dlfcn.h>
+#include <mach/mach.h>
 #include <signal.h>
 #include <stdlib.h>
 
@@ -743,6 +744,10 @@ static void PONormalizeIOS26PresentationContainerGeometry(UIView *container) {
 @property (nonatomic, assign) BOOL ios26HostedContentAwaitingInvalidation;
 @property (nonatomic, assign) BOOL ios26HostedContentUnavailableNotified;
 @property (nonatomic, assign) CFTimeInterval ios26HostedContentStableSince;
+@property (nonatomic, strong) NSMutableOrderedSet<NSString *> *keepAliveBundleIds;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, id> *keepAliveAssertions;
+@property (nonatomic, strong) NSMutableSet<NSNumber *> *resumedLaunchPIDs;
+@property (nonatomic, strong) dispatch_source_t keepAliveTimer;
 - (void)acquireProcessAssertionForBundleId:(NSString *)bundleId;
 - (void)releaseProcessAssertion;
 - (int)pidForBundleId:(NSString *)bundleId;
@@ -782,7 +787,8 @@ static void PONormalizeIOS26PresentationContainerGeometry(UIView *container) {
 - (void)canonicalizeOwnedHostedSceneServerFrameIfNeededForScene:(FBScene *)scene;
 - (void)publishUpdatedSceneStacks;
 - (void)releaseForegroundLeaseForceBackgroundFormerHost:(BOOL)forceBackgroundFormerHost
-                                      discardOwnedScene:(BOOL)discardOwnedScene;
+                                      discardOwnedScene:(BOOL)discardOwnedScene
+                                             keepAlive:(BOOL)keepAlive;
 - (void)invalidateIOS26PresentationContainersInSceneStack:(UIView *)sceneStack;
 - (BOOL)isCanonicalDefaultScene:(FBScene *)scene bundleId:(NSString *)bundleId;
 - (FBScene *)canonicalDefaultSceneForBundleId:(NSString *)bundleId;
@@ -1050,14 +1056,22 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
         return YES;
     }
     ContextHostManager *manager = [self sharedInstance];
-    if (!manager.isForegroundLeaseActive) {
-        return NO;
+    if (manager.isForegroundLeaseActive) {
+        NSString *bundleId = manager.hostedBundleId;
+        if (bundleId.length > 0 && POSceneIdentifierMatchesBundleIdentifier(identifier, bundleId)) {
+            return YES;
+        }
     }
-    NSString *bundleId = manager.hostedBundleId;
-    if (bundleId.length == 0) {
-        return NO;
+    // fix.1 收起后保活：App 已被托管过并进入保活池，即使租约不在也把 settings 压回前台
+    //（updateSettings hook 会改写 fg=1 / bg=0 / deact=0，等效 MilkyWay 的受管场景）。
+    if ([self keepAliveAfterCollapseEnabled]) {
+        for (NSString *bundleId in manager.keepAliveBundleIds) {
+            if (POSceneIdentifierMatchesBundleIdentifier(identifier, bundleId)) {
+                return YES;
+            }
+        }
     }
-    return POSceneIdentifierMatchesBundleIdentifier(identifier, bundleId);
+    return NO;
 }
 
 + (BOOL)shouldKeepForegroundForScene:(FBScene *)scene{
@@ -1069,10 +1083,7 @@ static BOOL POMainLayerIdentitiesEqual(NSArray<FBSceneLayer *> *lhs,
         return YES;
     }
     ContextHostManager *manager = [self sharedInstance];
-    if (!manager.isForegroundLeaseActive) {
-        return NO;
-    }
-    if (manager.hostedScene == scene) {
+    if (manager.isForegroundLeaseActive && manager.hostedScene == scene) {
         return YES;
     }
     NSString *identifier = nil;
@@ -1456,6 +1467,19 @@ static BOOL POSuspendedLaunchWithIdentifier(NSString *bundleId) {
     }
     BOOL launched = ((BOOL (*)(id, SEL, id, BOOL))objc_msgSend)(application, launchSelector, bundleId, YES);
     POLOG(@"[launch] %@ 返回 %d", bundleId, launched);
+    if (launched) {
+        // fix.1：挂起启动的进程必须有人 task_resume / SIGCONT 才会跑起来（否则场景永远 contentState=0）。
+        // 进程创建有延迟，分两次尝试；resumeSuspendedLaunchForBundleId: 按 pid 去重，重复调用无副作用。
+        __weak ContextHostManager *manager = [ContextHostManager sharedInstance];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [manager resumeSuspendedLaunchForBundleId:bundleId];
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [manager resumeSuspendedLaunchForBundleId:bundleId];
+        });
+    }
     return launched;
 }
 
@@ -1495,7 +1519,7 @@ static BOOL POSuspendedLaunchWithIdentifier(NSString *bundleId) {
         BOOL sceneValid = self.hostedScene != nil &&
             (![self.hostedScene respondsToSelector:@selector(isValid)] || [(id)self.hostedScene isValid]);
         if (!processAlive || !sceneValid) {
-            [self releaseForegroundLeaseForceBackgroundFormerHost:YES discardOwnedScene:YES];
+            [self releaseForegroundLeaseForceBackgroundFormerHost:YES discardOwnedScene:YES keepAlive:NO];
         }
     }
 
@@ -1869,7 +1893,7 @@ static BOOL POSuspendedLaunchWithIdentifier(NSString *bundleId) {
 }
 
 -(void)releaseForegroundLease{
-    [self releaseForegroundLeaseForceBackgroundFormerHost:NO discardOwnedScene:NO];
+    [self releaseForegroundLeaseForceBackgroundFormerHost:NO discardOwnedScene:NO keepAlive:YES];
 }
 
 -(void)releaseForegroundLeaseDiscardingOwnedScene{
@@ -1877,7 +1901,7 @@ static BOOL POSuspendedLaunchWithIdentifier(NSString *bundleId) {
     self.remnantReconnectClaimBundleId = nil;
     self.ownedCanonicalSceneAwaitingLeaseBundleId = nil;
     NSString *cachedOwnedBundleId = [self.ownedHostedBundleId copy];
-    [self releaseForegroundLeaseForceBackgroundFormerHost:YES discardOwnedScene:YES];
+    [self releaseForegroundLeaseForceBackgroundFormerHost:YES discardOwnedScene:YES keepAlive:NO];
     if (cachedOwnedBundleId.length > 0 && self.ownedHostedScene) {
         if ([self isCanonicalDefaultScene:self.ownedHostedScene bundleId:cachedOwnedBundleId]) {
             [self relinquishOwnedHostedSceneCacheForBundleId:cachedOwnedBundleId];
@@ -1888,7 +1912,13 @@ static BOOL POSuspendedLaunchWithIdentifier(NSString *bundleId) {
 }
 
 -(void)releaseForegroundLeaseForTargetSwitch{
-    [self releaseForegroundLeaseForceBackgroundFormerHost:YES discardOwnedScene:YES];
+    [self releaseForegroundLeaseForceBackgroundFormerHost:YES discardOwnedScene:YES keepAlive:NO];
+}
+
+// 原生接管（点图标全屏打开正在托管的 App）：场景交给系统，但 App 继续留在保活池，
+// 之后用户回到桌面时 settings hook 会把它压回前台态（真后台）。
+-(void)releaseForegroundLeaseForExternalTakeover{
+    [self releaseForegroundLeaseForceBackgroundFormerHost:YES discardOwnedScene:YES keepAlive:YES];
 }
 
 -(BOOL)isCanonicalDefaultScene:(FBScene *)scene bundleId:(NSString *)bundleId{
@@ -1983,7 +2013,7 @@ static BOOL POSuspendedLaunchWithIdentifier(NSString *bundleId) {
     }
 
     if (self.isForegroundLeaseActive && self.hostedScene == self.ownedHostedScene) {
-        [self releaseForegroundLeaseForceBackgroundFormerHost:YES discardOwnedScene:YES];
+        [self releaseForegroundLeaseForceBackgroundFormerHost:YES discardOwnedScene:YES keepAlive:NO];
         return;
     }
 
@@ -2017,7 +2047,8 @@ static BOOL POSuspendedLaunchWithIdentifier(NSString *bundleId) {
 }
 
 - (void)releaseForegroundLeaseForceBackgroundFormerHost:(BOOL)forceBackgroundFormerHost
-                                      discardOwnedScene:(BOOL)discardOwnedScene{
+                                      discardOwnedScene:(BOOL)discardOwnedScene
+                                             keepAlive:(BOOL)keepAlive{
     FBScene *scene = self.hostedScene;
     NSString *hostedId = [self.hostedBundleId copy];
     if (hostedId.length == 0) {
@@ -2030,6 +2061,15 @@ static BOOL POSuspendedLaunchWithIdentifier(NSString *bundleId) {
               hostedId, forceBackgroundFormerHost, discardOwnedScene, scene == self.ownedHostedScene,
               self.processAssertion != nil, [POApplicationHelper frontMostBundleId],
               [POHostDiagnostics describeScene:scene]);
+    }
+    // fix.1 收起保活：温和收起 / 原生接管 → 断言搬进保活池、场景不置后台（settings hook 继续压前台）；
+    // 显式关闭（红按钮）、看门狗失败、目标切换 → 从保活池摘除，按原版行为收尾。
+    BOOL keepAliveThisRelease = keepAlive && [[self class] keepAliveAfterCollapseEnabled] &&
+        hostedId.length > 0;
+    if (keepAliveThisRelease) {
+        [self adoptKeepAliveForBundleId:hostedId];
+    } else if (hostedId.length > 0) {
+        [self dropKeepAliveForBundleId:hostedId];
     }
     self.ios26HostedContentRecoveryPending = NO;
     self.ios26HostedContentRecoveryToken += 1;
@@ -2089,7 +2129,9 @@ static BOOL POSuspendedLaunchWithIdentifier(NSString *bundleId) {
     NSString *frontId = [POApplicationHelper frontMostBundleId];
     BOOL hostedIsFrontmost = hostedId.length > 0 && frontId.length > 0 &&
         ([hostedId isEqualToString:frontId] || [frontId isEqualToString:hostedId]);
-    if (scene && (ownsScene || forceBackgroundFormerHost || !hostedIsFrontmost)) {
+    if (scene && keepAliveThisRelease) {
+        POLOG(@"[release] %@ 保活中：不置后台（前台态由 settings hook 继续压制）", hostedId);
+    } else if (scene && (ownsScene || forceBackgroundFormerHost || !hostedIsFrontmost)) {
         POLOG(@"[release] %@ 把场景置回后台", hostedId);
         [self setForeground:NO forScene:scene];
     } else {
@@ -3591,11 +3633,24 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:self.hostedBundleId
     if (bundleId.length == 0) {
         return;
     }
+    id assertion = [self newProcessAssertionForBundleId:bundleId];
+    if (assertion) {
+        [self releaseProcessAssertion];
+        self.processAssertion = assertion;
+    }
+}
+
+// 构造一条防挂起断言（flags 与 MilkyWay 相同：PreventTaskSuspend | PreventTaskThrottleDown |
+// WantsForegroundResourcePriority | PreventThrottleDownUI，reason=7）。失败返回 nil。
+- (id)newProcessAssertionForBundleId:(NSString *)bundleId{
+    if (bundleId.length == 0) {
+        return nil;
+    }
     int pid = [self pidForBundleId:bundleId];
     if (pid <= 0) {
         POLOG(@"[assertion] %@ 取不到 pid，未申请防挂起断言（进程=%d）", bundleId,
               [self isProcessRunningForBundleId:bundleId]);
-        return;
+        return nil;
     }
 
     Class targetClass = NSClassFromString(@"RBSTarget");
@@ -3604,7 +3659,7 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:self.hostedBundleId
     if (!targetClass || !attrClass || !assertionClass) {
         POLOG(@"[assertion] RBS 类缺失 target=%d attr=%d assertion=%d", targetClass != nil, attrClass != nil,
               assertionClass != nil);
-        return;
+        return nil;
     }
 
     @try {
@@ -3621,12 +3676,10 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:self.hostedBundleId
         NSError *error = nil;
         BOOL acquired = [assertion acquireWithError:&error];
         POLOG(@"[assertion] %@ pid=%d acquire=%d error=%@", bundleId, pid, acquired, error);
-        if (acquired) {
-            [self releaseProcessAssertion];
-            self.processAssertion = assertion;
-        }
+        return acquired ? assertion : nil;
     } @catch (NSException *exception) {
         POLOG(@"[assertion] %@ 异常：%@ %@", bundleId, exception.name, exception.reason);
+        return nil;
     }
 }
 
@@ -3640,6 +3693,175 @@ hostedPresentationContentDidBecomeUnavailableForBundleId:self.hostedBundleId
         } @catch (__unused NSException *exception) {
         }
     }
+}
+
+#pragma mark - 收起后保活（fix.1）
+
++ (BOOL)keepAliveAfterCollapseEnabled{
+    return [[POApplicationHelper settings][@"keepAliveAfterCollapse"] boolValue];
+}
+
+- (NSArray<NSString *> *)keepAliveBundleIdentifiers{
+    return self.keepAliveBundleIds ? [self.keepAliveBundleIds array] : @[];
+}
+
+// 收起 / 原生接管时把当前断言搬进保活池（没有就现取一条），App 进入每秒重申前台的轮询。
+// 池上限 12 个（LRU），超出淘汰最旧的并留日志——避免无上限累积断言。
+- (void)adoptKeepAliveForBundleId:(NSString *)bundleId{
+    if (bundleId.length == 0) {
+        return;
+    }
+    if (!self.keepAliveBundleIds) {
+        self.keepAliveBundleIds = [NSMutableOrderedSet orderedSet];
+        self.keepAliveAssertions = [NSMutableDictionary dictionary];
+        self.resumedLaunchPIDs = [NSMutableSet set];
+    }
+    id previous = self.keepAliveAssertions[bundleId];
+    if (previous && previous != self.processAssertion) {
+        @try {
+            if ([previous respondsToSelector:@selector(invalidate)]) {
+                [previous invalidate];
+            }
+        } @catch (__unused NSException *exception) {
+        }
+        [self.keepAliveAssertions removeObjectForKey:bundleId];
+        POLOG(@"[keepalive] %@ 旧保活断言已作废（换新）", bundleId);
+    }
+    if (self.processAssertion) {
+        self.keepAliveAssertions[bundleId] = self.processAssertion;
+        self.processAssertion = nil;   // 归入保活池，不作废
+    } else if (!self.keepAliveAssertions[bundleId]) {
+        id assertion = [self newProcessAssertionForBundleId:bundleId];
+        if (assertion) {
+            self.keepAliveAssertions[bundleId] = assertion;
+        }
+    }
+    [self.keepAliveBundleIds removeObject:bundleId];
+    [self.keepAliveBundleIds addObject:bundleId];
+    while (self.keepAliveBundleIds.count > 12) {
+        NSString *oldest = self.keepAliveBundleIds.firstObject;
+        POLOG(@"[keepalive] 保活池已满（12），淘汰最旧的 %@", oldest);
+        [self dropKeepAliveForBundleId:oldest];
+    }
+    POLOG(@"[keepalive] %@ 收起保活（池=%lu：%@）", bundleId, (unsigned long)self.keepAliveBundleIds.count,
+          [self.keepAliveBundleIds array]);
+    [self startKeepAliveTimerIfNeeded];
+}
+
+- (void)dropKeepAliveForBundleId:(NSString *)bundleId{
+    if (bundleId.length == 0 || !self.keepAliveBundleIds) {
+        return;
+    }
+    id assertion = self.keepAliveAssertions[bundleId];
+    BOOL wasPresent = [self.keepAliveBundleIds containsObject:bundleId];
+    if (!wasPresent && !assertion) {
+        return;
+    }
+    [self.keepAliveBundleIds removeObject:bundleId];
+    [self.keepAliveAssertions removeObjectForKey:bundleId];
+    if (assertion && [assertion respondsToSelector:@selector(invalidate)]) {
+        @try {
+            [assertion invalidate];
+        } @catch (__unused NSException *exception) {
+        }
+    }
+    POLOG(@"[keepalive] %@ 解除保活（池=%lu）", bundleId, (unsigned long)self.keepAliveBundleIds.count);
+    if (self.keepAliveBundleIds.count == 0 && self.keepAliveTimer) {
+        dispatch_source_cancel(self.keepAliveTimer);
+        self.keepAliveTimer = nil;
+        POLOG(@"[keepalive] 保活池已空，定时器停止");
+    }
+}
+
+- (void)startKeepAliveTimerIfNeeded{
+    if (self.keepAliveTimer || self.keepAliveBundleIds.count == 0) {
+        return;
+    }
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                                     dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                              1.0 * NSEC_PER_SEC, 0.1 * NSEC_PER_SEC);
+    __weak ContextHostManager *weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        [weakSelf keepAliveTick];
+    });
+    dispatch_resume(timer);
+    self.keepAliveTimer = timer;
+    POLOG(@"[keepalive] 定时器启动（1Hz）");
+}
+
+// 每秒对保活池里的每个 App 重申前台（MilkyWay 同款）：settings 写入会经过 updateSettings hook，
+// hook 侧会把 fg/bg/deact 一并压回前台态；写失败 / 场景失效 → 解除该 App 的保活。
+- (void)keepAliveTick{
+    if (![ContextHostManager keepAliveAfterCollapseEnabled]) {
+        for (NSString *bundleId in [self.keepAliveBundleIds copy]) {
+            [self dropKeepAliveForBundleId:bundleId];
+        }
+        return;
+    }
+    for (NSString *bundleId in [self.keepAliveBundleIds copy]) {
+        if (self.isForegroundLeaseActive && [self.hostedBundleId isEqualToString:bundleId]) {
+            continue;   // 正在浮窗里托管，租约自己管
+        }
+        FBScene *scene = nil;
+        @try {
+            scene = [self canonicalDefaultSceneForBundleId:bundleId] ?: [self sceneForBundleId:bundleId];
+        } @catch (NSException *exception) {
+            scene = nil;
+        }
+        BOOL valid = scene && (![scene respondsToSelector:@selector(isValid)] || [(id)scene isValid]);
+        if (!valid) {
+            POLOG(@"[keepalive] %@ 场景失效或进程不在 → 解除保活", bundleId);
+            [self dropKeepAliveForBundleId:bundleId];
+            continue;
+        }
+        [self mutateSettingsForScene:scene withBlock:^(id settings){
+            if ([settings respondsToSelector:@selector(setForeground:)]) {
+                [settings setForeground:YES];
+            }
+            if ([settings respondsToSelector:@selector(setBackgrounded:)]) {
+                [settings setBackgrounded:NO];
+            }
+            if ([settings respondsToSelector:@selector(setDeactivationReasons:)]) {
+                [settings setDeactivationReasons:0];
+            }
+        }];
+        if ([POLog shouldLog:[@"keepalive.tick." stringByAppendingString:bundleId] interval:5.0]) {
+            POLOG(@"[keepalive] %@ 每秒重申前台 {%@}", bundleId,
+                  [POHostDiagnostics describeSettings:scene.settings]);
+        }
+    }
+}
+
+// fix.1 冷启动关键步：suspended:YES 启动的进程是被内核挂起的，没人 task_resume 它就永远停在
+// contentState=0（实机日志实锤：场景找到但 12s 看门狗超时「托管失败」）。
+// 这里用 MilkyWay 同款兜底：task_resume 优先，失败退 kill(pid, SIGCONT)；每个 pid 只做一次。
+- (void)resumeSuspendedLaunchForBundleId:(NSString *)bundleId{
+    int pid = [self pidForBundleId:bundleId];
+    if (pid <= 0) {
+        return;
+    }
+    if (!self.resumedLaunchPIDs) {
+        self.resumedLaunchPIDs = [NSMutableSet set];
+    }
+    if ([self.resumedLaunchPIDs containsObject:@(pid)]) {
+        return;
+    }
+    [self.resumedLaunchPIDs addObject:@(pid)];
+    mach_port_t task = MACH_PORT_NULL;
+    kern_return_t kr = task_for_pid(mach_task_self(), pid, &task);
+    if (kr == KERN_SUCCESS && task != MACH_PORT_NULL) {
+        kern_return_t resumeKr = task_resume(task);
+        mach_port_deallocate(mach_task_self(), task);
+        POLOG(@"[resume] %@ pid=%d task_resume=%d（0=成功）", bundleId, pid, resumeKr);
+        if (resumeKr == KERN_SUCCESS) {
+            return;
+        }
+    } else {
+        POLOG(@"[resume] %@ pid=%d task_for_pid=%x → SIGCONT 兜底", bundleId, pid, kr);
+    }
+    int rc = kill(pid, SIGCONT);
+    POLOG(@"[resume] %@ pid=%d SIGCONT=%d", bundleId, pid, rc);
 }
 
 static SBApplication *applicationForID(NSString *applicationID){

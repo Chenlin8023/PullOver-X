@@ -53,3 +53,8 @@
 "System Apps" = "系统应用";
 "Tap an app below to select" = "请点击列表应用进行选择";
 "Search" = "搜索";
+"Floating Window" = "浮窗";
+"Keep Apps Alive When Collapsed" = "收起后保持 App 运行（真后台）";
+"Tear Down Host Views on Collapse" = "收起时拆除宿主视图";
+"Left-handed Handle" = "左手模式（把手换边）";
+"Keep-alive lets collapsed apps keep running in the background. Tear-down removes the hidden hosting views on collapse (fixes the purple flash / dead touch after opening an app fullscreen). Handle side mirrors the button inside the floating menu." = "「真后台」：收起浮窗后 App 继续运行不冻结（等效 MilkyWay）。「拆除宿主视图」修复收起后全屏打开时的屏闪与触摸失灵。把手位置与浮窗菜单里的摆放切换等效。";
