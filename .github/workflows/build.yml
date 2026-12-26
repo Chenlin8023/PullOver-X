@@ -4,8 +4,9 @@ name: build-deb
 # 手动触发可选路线（inputs.route）：
 #   xcode-27       原生 xcodebuild（Xcode 27.2，与上游发布包同工具链）——默认，推送触发也走这条
 #   fallback       macos-26 镜像（arm64，Xcode 26.6）手工编译 tools/manual-build.sh —— xcode-27 机器抢不到时用
-#   fallback-intel macos-15-intel 镜像（Xcode 26.3）手工编译 —— 机器最好抢，但 Homebrew 在 Intel 上
-#                  没有预编译包，装依赖要从源码编译 ~25 分钟，只作最后备用
+#   fallback-intel macos-15-intel 镜像（Xcode 26.3）手工编译 —— 机器最好抢
+# 不装任何 Homebrew 包：打包用 theos 自带 dm.pl（Perl，非 root 自动 root:wheel 属主），
+# gmake 用系统自带 GNU make 3.81（theos 明确支持），ldid 用不上（theos / 本工程都不调它）。
 # 发版/上源不在这里——这里只出实机测试包。
 
 on:
@@ -36,8 +37,6 @@ jobs:
       COPYFILE_DISABLE: "1"
       XCODE_APP: ${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback' && '/Applications/Xcode_26.6.app') || (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback-intel' && '/Applications/Xcode_26.3.app') || '/Applications/Xcode_27.2.app' }}
       POX_USE_SHIM: ${{ (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback' && '1') || (github.event_name == 'workflow_dispatch' && inputs.route == 'fallback-intel' && '1') || '' }}
-      HOMEBREW_NO_AUTO_UPDATE: "1"
-      HOMEBREW_NO_INSTALL_UPGRADE: "1"
     steps:
       - uses: actions/checkout@v4
 
@@ -49,23 +48,18 @@ jobs:
 
       - name: Select Xcode
         run: |
-          echo "route: runner=$RUNNER_NAME xcode=$XCODE_APP shim='${POX_USE_SHIM}'"
+          echo "route: xcode=$XCODE_APP shim='${POX_USE_SHIM}'"
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
 
-      - name: Install build deps
+      # 不装任何 Homebrew 包（打包是 dm.pl、make 用系统 3.81、终审是纯 Python）——只核对工具在
+      - name: Tool check
         run: |
-          set -u
-          for i in 1 2 3; do
-            if brew install dpkg make ldid; then break; fi
-            echo "brew attempt $i failed; retrying in 30s"
-            sleep 30
-            [ "$i" = 3 ] && exit 1
+          for tool in perl make tar ar python3 shasum plutil codesign xcrun; do
+              command -v "$tool" >/dev/null || { echo "missing: $tool"; exit 1; }
           done
-          command -v dpkg-deb >/dev/null || { echo "dpkg-deb missing"; exit 1; }
-          command -v gmake >/dev/null || { echo "gmake missing"; exit 1; }
-          command -v ldid >/dev/null || { echo "ldid missing"; exit 1; }
+          make --version | head -1
           python3 --version
 
       - name: Setup theos (roothide fork) + AltList stub
